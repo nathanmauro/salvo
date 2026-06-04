@@ -1,0 +1,1845 @@
+#!/usr/bin/env python3
+"""salvo — a weapons system for Claude Code sessions.
+
+Fire sessions like fireworks or guided missiles; kill and respawn at will;
+never do the Ctrl-C -> reseed dance again. salvo owns ZERO authoritative state:
+every live fact is re-derived from tmux + on-disk transcripts, so you can kill
+salvo mid-flight and every shot keeps running (resume with `claude --resume <sid>`).
+
+Conceptual spine = SPREAD x CHARGE — a 2x3 matrix that IS the claude argv:
+
+  CHARGE  how much awareness a shot carries when it leaves the barrel:
+    fresh    new session id, blank-ish mind   claude --session-id <new>
+    charged  preloaded with a distilled seed   … --append-system-prompt "$(seed)"
+    lock     re-enter / fork an existing thread claude --resume <id> [--fork-session]
+  SPREAD  how many beams and their geometry:
+    laser    one focused shot                  1 tmux pane
+    spray    a fan, one shot per target        N tmux panes (a tiled grid)
+
+verbs (this file): fresh · charged · continue · lock · spray · attach · radar · arcade · vent.
+
+  salvo fresh [--model sonnet] [--dry-run] [-- PROMPT]   cold laser: one new session
+  salvo charged [--from <sid>] [-- PROMPT]  cold laser PRELOADED with a distilled seed
+  salvo continue [-- PROMPT]            resume the most-recent thread in THIS repo
+  salvo lock <sid-prefix> [-- PROMPT]   re-enter a thread; auto-FORK if it is live
+  salvo lock <sid-prefix> --fork        force a clone (new id, original untouched)
+  salvo spray --targets a,b,c [-- PROMPT]            fan N fresh shots into a tiled grid
+  salvo spray --charge fork --from <sid> --targets …  fan N forks of one thread
+  salvo attach <grid-id>                tmux-attach to a grid/session (free fireworks view)
+  salvo radar [--json]                  list salvo's live shots (re-derived from tmux)
+  salvo radar --all [--json]            + FOREIGN shots (claude agents --json), classified
+  salvo radar --lockable [--json]       enumerate resumable threads for THIS repo's keys
+  salvo radar --watch [--interval N]    live refresh loop of the radar table (TTY; Ctrl-C)
+  salvo arcade [--watch] [--json]       per-shot board; child agents/workflows folded in by sid
+  salvo vent <sid-prefix>               kill one shot (group-kill; MCP children die too)
+  salvo vent --spray <grid-id>          kill a whole fan (every beam of one grid)
+  salvo vent --all                      kill every salvo shot (capped)
+  salvo vent --force <pid> [--yes]      kill a non-salvo pid (denylist-guarded)
+  salvo                                 print the spread x charge cheat-sheet
+
+Safety invariants (each verified live; see docs/SALVO.md):
+  * Pre-mint the session id BEFORE launch, so the transcript path is known with
+    no discovery handshake.  sid = uuidgen v4, never reused.
+  * The tmux pane command is EXACTLY `claude --session-id <sid> …` with no
+    trailer, so pane_pid is the claude leaf and pgid == pid. (A `; sleep`/`&&`
+    trailer makes pane_pid resolve to the trailer and silently breaks vent.)
+  * vent's DEFAULT target is a pgid salvo itself launched — re-derived live from
+    the salvo-* tmux panes (an allowlist). Killing any pid salvo did NOT launch
+    needs --force, which then runs a denylist (--bg-spare/--bg-pty-host/
+    --remote-control/daemon run) because real phone remote-control sessions and
+    a shared spare-daemon pool both pass a naive "top-level claude" check.
+  * Group-kill: `kill -TERM -<pgid>` (negative pgid = whole group) so a shot's
+    MCP children die with it; escalate -KILL after a grace window.
+  * key_from_cwd() is ONE-WAY — used only to LOCATE a project dir. Never
+    reconstruct a cwd from a dir name; read the in-file `cwd` field instead.
+  * `claude agents --json` is a SECONDARY feed (radar --all): it lists shots salvo
+    did NOT launch — including the shared spare-daemon pool and phone-driven
+    --remote-control sessions. Each is classified (spare/remote/foreign-agent) so
+    the hazard is VISIBLE; tmux wins for salvo's OWN shots (reconciled by sid).
+    These are display-only — vent still refuses them without --force's denylist.
+  * radar --lockable enumerates DEPTH-1 uuid-stemmed *.jsonl for this repo's keys
+    only. Depth-1 ONLY: a `<sid>/` subdir holds subagent files often newer than
+    the parent. Labels (gitBranch/cwd/version) come from a defensive per-line tail
+    parse — ~5% of mid-write reads yield torn JSON, so a torn line is skipped, never
+    fatal.
+  * lock auto-picks resume-vs-fork by LIVENESS: a LIVE thread is forkable, NOT
+    resumable-in-place (a second concurrent `--resume` on one transcript corrupts
+    it), so live => `--resume <sid> --fork-session` (new claude-minted id, original
+    untouched); quiesced => `--resume <sid>`. `--fork` forces a clone. lock refuses
+    an ambiguous prefix and refuses spray x lock-resume (cannot resume one thread
+    into N beams). Stale / version-mismatched targets WARN but still lock.
+  * spray fans N beams into ONE collision-proof grid session `salvo-<uuid8>` (we check
+    has-session and treat a nonzero new-session as fatal — never silently attach to an
+    existing grid). Every pane is the SAME bare-leaf transport (pgid == pid), so each
+    beam stays an independent, ventable shot; the grid is shared geometry only, never
+    shared state. NO headless transport in v1 (a detached headless spray is a macOS
+    reaper/orphan tar pit). spray refuses --charge lock-resume (resume one thread into
+    N beams corrupts the transcript -> use --charge fork) and refuses --charge charged
+    until Slice 4 (no firing a fresh shot mislabeled 'charged'). A fan above
+    SALVO_MAX_SPRAY confirms-before-fire (and on a non-TTY refuses without --yes);
+    SALVO_MAX_KILL is the absolute backstop. `vent --spray <id>` group-kills a whole
+    fan; `salvo attach <id>` hands the terminal to the grid (free fireworks).
+  * charged is `fresh` (a NEW pre-minted sid, deterministic transcript path) carrying a
+    REAL distilled seed — never a fresh shot mislabeled 'charged'. The seed is built with
+    the Slice-0-fixed `build-seed.js --handoff <src-sid> --out <SEED>`. Conservative
+    seed-source policy (three SessionStart injectors already stack — avoid context bloat):
+    --from <sid-prefix> picks an explicit source thread (this repo's keys); else a
+    pre-built ~/.claude/seeds/<key>-latest.md wins; else the MOST-RECENT prior session is
+    built from. charged REFUSES TO FIRE when no real seed can be produced — no source
+    thread, a nonzero builder exit, an empty/degraded seed (the builder's loud
+    `DEGRADED raw-jsonl tail` WARN is surfaced and ABORTS) — so a hollow 'charged' shot is
+    impossible. Delivery follows the 8KB split: a seed < SEED_INLINE_MAX rides in the pane
+    argv as `--append-system-prompt "$(cat SEED)"` (so it shows in `ps`/radar); a larger
+    seed stays on disk and is handed to the pane via `CLAUDE_SEED_FILE=<path>` (the
+    inject-seed SessionStart hook delivers it) so a multi-KB seed never bloats the argv.
+    The launch rides the Slice-1 bare-leaf pane transport, so a charged shot is ventable
+    (pgid == pid) exactly like any other.
+
+Env knobs:
+  SALVO_CLAUDE_BIN   the claude binary (default "claude"); injectable for tests
+  SALVO_CLAUDE_ARGS  extra global claude args for every fired shot
+  SALVO_STATE_DIR    advisory log dir (default ~/.local/state/cockpit/salvo)
+  SALVO_MAX_SPRAY    confirm-before-fire threshold (default 4; used in Slice 3)
+  SALVO_STALE_SECS   lock staleness-WARN threshold (default 14d; never refuses)
+  SALVO_SEEDS_DIR    pre-built seed dir for charged (default ~/.claude/seeds)
+  SALVO_SEED_BUILDER seed-builder command prefix (rich build-seed.js if present,
+                     else shipped tools/seed-builder.py);
+                     injectable for tests (we append --handoff <sid> --out <path>)
+  SALVO_DIR          repo root override (default = this file's repo)
+
+Exit code is 0 on normal operation; nonzero only on a usage/precondition error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def split_env_args(name: str, default: str = "") -> list[str]:
+    raw = os.environ.get(name, default)
+    try:
+        return shlex.split(raw)
+    except ValueError as e:
+        sys.stderr.write(f"salvo: {name} is not valid shell-style args: {e}\n")
+        sys.exit(1)
+
+
+HOME = Path.home()
+DEFAULT_SALVO_DIR = Path(__file__).resolve().parent
+SALVO_DIR = Path(os.environ.get("SALVO_DIR", DEFAULT_SALVO_DIR))
+PROJECTS_ROOT = HOME / ".claude" / "projects"
+STATE_DIR = Path(os.environ.get("SALVO_STATE_DIR", HOME / ".local" / "state" / "cockpit" / "salvo"))
+SHOTS_LOG = STATE_DIR / "shots.jsonl"
+CLAUDE_BIN = os.environ.get("SALVO_CLAUDE_BIN", "claude")
+CLAUDE_ARGS = split_env_args("SALVO_CLAUDE_ARGS")
+MAX_SPRAY = int(os.environ.get("SALVO_MAX_SPRAY", "4"))
+MAX_KILL = int(os.environ.get("SALVO_MAX_KILL", "24"))  # runaway-vent backstop
+GRACE_SECS = float(os.environ.get("SALVO_VENT_GRACE", "3"))
+SHOTS_LOG_CAP = 256 * 1024  # truncate advisory log past this
+
+# charged (Slice 4): seed source + builder + the 8KB inline/file delivery split.
+SEEDS_DIR = Path(os.environ.get("SALVO_SEEDS_DIR", HOME / ".claude" / "seeds"))
+# the seed builder is a COMMAND PREFIX (split like a shell argv) so it is injectable
+# for tests; default is a rich local node renderer when present, else the shipped
+# reference builder. We append --handoff <sid> --out <path>.
+DEFAULT_BUILD_SEED_JS = HOME / ".claude" / "hooks" / "build-seed.js"
+DEFAULT_REFERENCE_SEED_BUILDER = DEFAULT_SALVO_DIR / "tools" / "seed-builder.py"
+if DEFAULT_BUILD_SEED_JS.exists():
+    DEFAULT_SEED_BUILDER = f"node {shlex.quote(str(DEFAULT_BUILD_SEED_JS))}"
+else:
+    DEFAULT_SEED_BUILDER = f"{shlex.quote(sys.executable)} {shlex.quote(str(DEFAULT_REFERENCE_SEED_BUILDER))}"
+SEED_BUILDER = split_env_args("SALVO_SEED_BUILDER", DEFAULT_SEED_BUILDER)
+SEED_INLINE_MAX = 8 * 1024  # < this -> --append-system-prompt; >= -> CLAUDE_SEED_FILE
+
+# These flags define salvo's transport and transcript invariants. Letting
+# SALVO_CLAUDE_ARGS set them would make dry-runs lie and live shots unsafe.
+SALVO_OWNED_CLAUDE_FLAGS = {
+    "-c", "--continue", "-r", "--resume", "--session-id", "--fork-session",
+    "--append-system-prompt", "--append-system-prompt-file", "--max-turns",
+}
+
+# argv tokens that mark a process salvo must NEVER kill on the --force path.
+PROTECTED_ARGV = ("--bg-spare", "--bg-pty-host", "--remote-control", "daemon run", "--bg-")
+
+# environment threaded into every subprocess salvo spawns/reads (zoxide prints a
+# stderr doctor warning that corrupts parsed output).
+SUBPROC_ENV = {**os.environ, "_ZO_DOCTOR": "0"}
+
+ANSI = {
+    "reset": "\033[0m", "dim": "\033[2m", "bold": "\033[1m",
+    "cyan": "\033[36m", "green": "\033[32m", "red": "\033[31m",
+    "yellow": "\033[33m", "grey": "\033[90m",
+}
+
+
+# ---------------------------------------------------------------------------
+# tiny helpers
+# ---------------------------------------------------------------------------
+def err(msg: str) -> None:
+    sys.stderr.write(msg + "\n")
+
+
+def die(msg: str, code: int = 1):
+    err(f"salvo: {msg}")
+    sys.exit(code)
+
+
+def color(s: str, c: str, *, tty: bool) -> str:
+    if not tty or c not in ANSI:
+        return s
+    return f"{ANSI[c]}{s}{ANSI['reset']}"
+
+
+def run(cmd: list, *, check: bool = False, capture: bool = True) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            cmd, env=SUBPROC_ENV, check=check,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            text=True,
+        )
+    except OSError as e:
+        # The binary isn't on PATH / isn't executable (e.g. tmux not installed). Degrade to
+        # a synthetic nonzero result so callers that gate on returncode (have_tmux, the
+        # has-session checks, …) hit the documented precondition `die("tmux not found…")`
+        # path instead of an uncaught FileNotFoundError traceback. We never pass check=True
+        # for an OPTIONAL binary, so this preserves the graceful-failure contract; a
+        # check=True caller still raises (a missing REQUIRED binary is a real error).
+        if check:
+            raise
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def mint_sid() -> str:
+    """A fresh v4 session id. Never reuse/derive one (claude rejects --session-id
+    reuse with a hard 'Session ID already in use')."""
+    return str(uuid.uuid4()).lower()
+
+
+def key_from_cwd(cwd: str) -> str:
+    """ONE-WAY: cwd -> on-disk project-key dir name. Locate only; never invert."""
+    return re.sub(r"[^a-zA-Z0-9]", "-", cwd)
+
+
+def transcript_path(sid: str, cwd: str) -> Path:
+    return PROJECTS_ROOT / key_from_cwd(cwd) / f"{sid}.jsonl"
+
+
+def has_prior_session(cwd: str) -> bool:
+    """True if a resumable (depth-1, uuid-stemmed) transcript exists for this cwd's
+    project key — i.e. `claude -c` will resume rather than silently start fresh."""
+    d = PROJECTS_ROOT / key_from_cwd(cwd)
+    if not d.is_dir():
+        return False
+    for f in d.glob("*.jsonl"):
+        if _is_uuid(f.stem):
+            return True
+    return False
+
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _is_uuid(s: str) -> bool:
+    return bool(_UUID_RE.match(s.lower()))
+
+
+# ---------------------------------------------------------------------------
+# advisory shot log (never read for correctness; state re-derives from tmux)
+# ---------------------------------------------------------------------------
+def record_shot(rec: dict) -> None:
+    """Append a TINY (< PIPE_BUF) record so O_APPEND stays atomic. Reference seeds
+    and prompts by path/snippet, never embed large text."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        line = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
+        if len(line) > 4000:  # keep under macOS PIPE_BUF (4096)
+            rec = {k: rec[k] for k in ("sid", "salvo_id", "ts", "charge", "spread",
+                                       "cwd", "tmux", "pane", "pid", "pgid") if k in rec}
+            line = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
+        fd = os.open(SHOTS_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        _truncate_log_if_big()
+    except OSError:
+        pass  # advisory only; a write failure must never block a shot
+
+
+def _truncate_log_if_big() -> None:
+    try:
+        if SHOTS_LOG.stat().st_size <= SHOTS_LOG_CAP:
+            return
+        lines = SHOTS_LOG.read_text(errors="replace").splitlines()[-2000:]
+        SHOTS_LOG.write_text("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def load_shot_meta() -> dict:
+    """sid -> latest advisory record (prompt/charge/ts for display only)."""
+    meta: dict = {}
+    try:
+        for line in SHOTS_LOG.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # tolerate a torn line; never abort
+            sid = rec.get("sid")
+            if sid:
+                meta[sid] = rec
+    except OSError:
+        pass
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# tmux + ps: the live, authoritative source for salvo's OWN shots
+# ---------------------------------------------------------------------------
+def tmux(args: list, *, check: bool = False) -> str:
+    cp = run(["tmux", *args], check=check)
+    return cp.stdout if cp.returncode == 0 else ""
+
+
+def have_tmux() -> bool:
+    return run(["tmux", "-V"]).returncode == 0
+
+
+def ps_field(pid: str, field: str) -> str:
+    if not pid:
+        return ""
+    cp = run(["ps", "-o", f"{field}=", "-p", str(pid)])
+    return cp.stdout.strip() if cp.returncode == 0 else ""
+
+
+def extract_session_id(argv: str) -> str:
+    """The sid a live shot carries in its argv. `fresh` plants `--session-id <sid>`;
+    `lock` resume-in-place re-enters with `--resume <sid>` (that sid IS the thread).
+    A FORK (`--resume <old> --fork-session`) gets a NEW, claude-minted id that is NOT
+    in argv — so a fork pane shows no sid here and is labelled by tmux, like `continue`
+    (reading `<old>` would mislabel the fork as its untouched parent)."""
+    m = re.search(r"--session-id[= ]+([0-9a-fA-F-]{36})", argv)
+    if m:
+        return m.group(1).lower()
+    if "--fork-session" in argv:
+        return ""  # forked id is claude-minted, not the parent's --resume <old>
+    m = re.search(r"(?:--resume|-r)[= ]+([0-9a-fA-F-]{36})", argv)
+    return m.group(1).lower() if m else ""
+
+
+def list_salvo_shots() -> list:
+    """Re-derive every salvo-owned shot LIVE from tmux. This is authoritative —
+    salvo's own shots do NOT appear in `claude agents --json` (verified), so tmux
+    is the source of truth. Survives a salvo restart with zero persisted state."""
+    if not have_tmux():
+        return []
+    # #{@salvo} reads salvo's per-session PROVENANCE marker directly inside the SAME
+    # list-panes call (no extra tmux round-trip); it renders empty for any session salvo
+    # did not stamp.
+    fmt = "#{session_name}\t#{@salvo}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}"
+    shots = []
+    for line in tmux(["list-panes", "-a", "-F", fmt]).splitlines():
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        sess, owned, pane_id, pane_pid, dead, status = parts[:6]
+        # PROVENANCE GATE (allowlist-primary, invariant #3): claim a pane ONLY when its
+        # session carries salvo's own @salvo marker. The salvo-* name is a cheap
+        # pre-filter, but the marker is AUTHORITATIVE — it is the one signal salvo itself
+        # plants, so a user's unrelated `salvo-foo` tmux session (no marker) can never be
+        # a radar/vent target. Stronger than a command-string check: it also identifies a
+        # DEAD pane (remain-on-exit), which has no live argv left to inspect.
+        if owned != "1" or not sess.startswith("salvo-"):
+            continue
+        argv = ps_field(pane_pid, "command") if dead == "0" else ""
+        pgid = ps_field(pane_pid, "pgid") if dead == "0" else ""
+        sid = extract_session_id(argv)
+        if dead == "0":
+            state = "in-flight"
+        elif status in ("", "0"):
+            state = "hit"
+        else:
+            state = "crash"
+        shots.append({
+            "tmux": sess, "pane": pane_id, "pid": pane_pid.strip(),
+            "pgid": pgid.strip(), "dead": dead, "status": status,
+            "sid": sid, "argv": argv, "state": state,
+        })
+    return shots
+
+
+def is_protected(argv: str) -> bool:
+    return any(tok in argv for tok in PROTECTED_ARGV)
+
+
+# ---------------------------------------------------------------------------
+# claude agents --json: the SECONDARY feed for FOREIGN shots (radar --all)
+#
+# salvo's OWN shots never show here (verified) — this lists shots salvo did NOT
+# launch, which is exactly the spare/remote hazard surface invariant #3 warns
+# about. Each row is classified so the hazard is VISIBLE; it is display-only.
+# ---------------------------------------------------------------------------
+def classify_agent(rec: dict) -> str:
+    """Classify a `claude agents --json` row by the live argv of its pid. Mirrors
+    the --force denylist: a protected token => spare/remote (never a vent target);
+    everything else is a benign foreign-agent. argv (not the json) is load-bearing
+    because the json alone does not flag the spare pool or phone remote-control."""
+    argv = ps_field(str(rec.get("pid", "")), "command")
+    if "--remote-control" in argv:
+        return "remote"
+    if any(tok in argv for tok in ("--bg-spare", "--bg-pty-host", "--bg-", "daemon run")):
+        return "spare"
+    return "foreign-agent"
+
+
+def list_foreign_agents() -> list:
+    """Re-derive FOREIGN (non-salvo) shots LIVE from `claude agents --json`. Returns
+    a classified, normalized list. Best-effort: a missing binary / nonzero exit /
+    torn json yields [] — this is a secondary feed and must never block radar."""
+    try:
+        cp = subprocess.run(
+            [CLAUDE_BIN, "agents", "--json"], env=SUBPROC_ENV,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if cp.returncode != 0 or not cp.stdout.strip():
+        return []
+    try:
+        rows = json.loads(cp.stdout)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for rec in rows:
+        if not isinstance(rec, dict):
+            continue
+        sid = str(rec.get("sessionId", "")).lower()
+        started = rec.get("startedAt")
+        out.append({
+            "sid": sid,
+            "pid": str(rec.get("pid", "")),
+            "cwd": rec.get("cwd", ""),
+            "kind": rec.get("kind", ""),
+            "status": rec.get("status", ""),
+            "name": rec.get("name", ""),
+            "started": started,
+            "kclass": classify_agent(rec),
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# lockable threads: depth-1 uuid-stemmed transcripts for THIS repo's keys
+# (the resume/fork surface for Slice 2 — radar --lockable enumerates it)
+# ---------------------------------------------------------------------------
+def repo_keys(cwd: str) -> list:
+    """Project keys to scan for lockable threads: the keys of THIS git repo's worktree
+    roots (a worktree and its main repo are SEPARATE on-disk keys — verified this repo
+    has two) plus cwd itself. Scoped to the repo via `git worktree list`, NOT cwd's
+    unrelated ancestors (which would drag in generic ~/ and ~/Developer sessions).
+    Falls back to just cwd's key outside a git repo. ONE-WAY: keys locate dirs only."""
+    candidates = [cwd]
+    cp = run(["git", "-C", cwd, "worktree", "list", "--porcelain"])
+    if cp.returncode == 0:
+        for line in cp.stdout.splitlines():
+            if line.startswith("worktree "):
+                candidates.append(line[len("worktree "):].strip())
+    seen, out = set(), []
+    for c in candidates:
+        k = key_from_cwd(c)
+        if k not in seen and (PROJECTS_ROOT / k).is_dir():
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _thread_labels(path: Path) -> dict:
+    """Defensive per-line tail parse for display labels (gitBranch, the in-file cwd,
+    and the recording claude `version`). ~5% of mid-write reads yield torn JSON, so
+    each line is parsed in a try/except and a torn one is skipped — never fatal.
+    Capped: stop once all labels are found or after a few lines, so a multi-MB
+    transcript stays cheap."""
+    branch, cwd, version = "", "", ""
+    try:
+        with path.open(errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= 40 or (branch and cwd and version):
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # torn mid-write line — skip, never abort
+                if not isinstance(o, dict):
+                    continue
+                if not branch and o.get("gitBranch"):
+                    branch = str(o["gitBranch"])
+                if not cwd and o.get("cwd"):
+                    cwd = str(o["cwd"])  # READ the in-file cwd; never invert the key
+                if not version and o.get("version"):
+                    version = str(o["version"])
+    except OSError:
+        pass
+    return {"branch": branch, "cwd": cwd, "version": version}
+
+
+def lockable_threads(cwd: str) -> list:
+    """Enumerate DEPTH-1, uuid-stemmed *.jsonl for this repo's keys — the resumable
+    threads. DEPTH-1 ONLY: a `<sid>/` subdir holds subagent/workflow files often
+    newer than the parent, so a recursive scan would surface non-resumable junk.
+    Newest first by mtime; labels via a defensive tail parse."""
+    rows = []
+    for key in repo_keys(cwd):
+        d = PROJECTS_ROOT / key
+        for f in d.glob("*.jsonl"):  # glob('*') is depth-1 — never '**'
+            if not (f.is_file() and _is_uuid(f.stem)):
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                continue
+            lab = _thread_labels(f)
+            rows.append({
+                "sid": f.stem.lower(), "key": key, "path": str(f),
+                "mtime": mtime, "branch": lab["branch"], "cwd": lab["cwd"],
+                "version": lab["version"],
+            })
+    rows.sort(key=lambda r: r["mtime"], reverse=True)
+    return rows
+
+
+def shot_activity(sid: str, cwd_hint: str = "", base_keys: list | None = None) -> tuple:
+    """Collapse a shot's CHILD transcripts into its parent row for arcade. One shot fans
+    into many files: subagent/workflow jsonl land under PROJECTS_ROOT/<key>/<sid>/**
+    (verified — a real shot fans into ~10-21). Returns (child_count, newest_mtime), where
+    newest_mtime spans the parent <sid>.jsonl AND every child = the shot's last on-disk
+    activity (a SOFT tint only; tmux pane state stays authoritative). A shot with NO sid
+    (a fork/continue, whose id is claude-minted and absent from argv) can't be collapsed
+    -> (0, 0.0). Scans this repo's keys plus the advisory cwd-hint key; depth UNDER <sid>/
+    is the whole point here (collapse the children) — distinct from lockable's strict
+    depth-1 parent scan. base_keys lets the caller resolve `repo_keys` ONCE per pass (a
+    `git worktree list` subprocess) instead of re-spawning it per shot — load-bearing under
+    `arcade --watch`, where the pass repeats every refresh."""
+    if not sid:
+        return (0, 0.0)
+    sid = sid.lower()
+    keys = set(base_keys) if base_keys is not None else set(repo_keys(os.getcwd()))
+    if cwd_hint:
+        keys.add(key_from_cwd(cwd_hint))
+    count, newest = 0, 0.0
+    for k in keys:
+        base = PROJECTS_ROOT / k
+        parent = base / f"{sid}.jsonl"
+        try:
+            if parent.is_file():
+                newest = max(newest, parent.stat().st_mtime)
+        except OSError:
+            pass
+        child_dir = base / sid
+        if child_dir.is_dir():
+            for f in child_dir.rglob("*.jsonl"):  # subagents|workflows/** — collapse all
+                try:
+                    count += 1
+                    newest = max(newest, f.stat().st_mtime)
+                except OSError:
+                    pass
+    return (count, newest)
+
+
+# how stale a quiesced thread can get before lock prints a soft staleness WARN.
+STALE_SECS = float(os.environ.get("SALVO_STALE_SECS", str(14 * 86400)))
+
+
+_claude_version_cache: list = []  # one-shot memo: [] unknown, [str] resolved
+
+
+def claude_version() -> str:
+    """The running `claude --version` (just the x.y.z), best-effort + memoized. Used
+    only to WARN on a version-mismatched lock target — never load-bearing, so a
+    missing binary / nonzero exit yields '' (no warn) rather than blocking the lock."""
+    if _claude_version_cache:
+        return _claude_version_cache[0]
+    ver = ""
+    try:
+        cp = run([CLAUDE_BIN, "--version"])
+        if cp.returncode == 0:
+            m = re.search(r"\d+\.\d+\.\d+", cp.stdout)
+            ver = m.group(0) if m else ""
+    except OSError:
+        ver = ""
+    _claude_version_cache.append(ver)
+    return ver
+
+
+def sid_is_live(sid: str) -> bool:
+    """True iff a LIVE process currently holds this sid — so lock must FORK rather
+    than resume-in-place (concurrent `--resume` on one transcript corrupts it). Two
+    live sources: salvo's own in-flight panes (tmux, authoritative for own shots) and
+    foreign shots (`claude agents --json` — the spare/remote/phone surface). A fork's
+    own pane carries no sid (see extract_session_id), so it can't false-positive a
+    re-fork of the same parent."""
+    if not sid:
+        return False
+    sid = sid.lower()
+    for s in list_salvo_shots():
+        if s["dead"] == "0" and s.get("sid") == sid:
+            return True
+    for f in list_foreign_agents():
+        if f.get("sid") == sid:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# spawning
+# ---------------------------------------------------------------------------
+def _claude_flag_name(token: str) -> str:
+    if token.startswith("--") and "=" in token:
+        return token.split("=", 1)[0]
+    return token
+
+
+def _configured_claude_args(args=None) -> list:
+    bad = [_claude_flag_name(a) for a in CLAUDE_ARGS
+           if _claude_flag_name(a) in SALVO_OWNED_CLAUDE_FLAGS]
+    if bad:
+        die("SALVO_CLAUDE_ARGS cannot include salvo-owned transport flags: "
+            f"{', '.join(sorted(set(bad)))}")
+
+    out = [*CLAUDE_ARGS]
+    model = getattr(args, "model", None)
+    effort = getattr(args, "effort", None)
+    if model:
+        out += ["--model", model]
+    if effort:
+        out += ["--effort", effort]
+    return out
+
+
+def build_claude_cmd(extra: list, prompt: str, args=None) -> list:
+    cmd = [CLAUDE_BIN, *_configured_claude_args(args), *extra]
+    if prompt:
+        cmd.append(prompt)
+    return cmd
+
+
+def spawn_pane(session: str, claude_cmd: list, cwd: str, extra_env: dict | None = None) -> dict:
+    """Fire claude_cmd as the EXACT, trailer-free command of a fresh tmux pane so
+    pane_pid is the claude leaf and pgid == pid. Returns the captured shot facts.
+
+    extra_env (charged's CLAUDE_SEED_FILE path) is delivered via repeated `tmux -e
+    KEY=VALUE`, which sets the pane's ENVIRONMENT — NOT the pane command — so the
+    bare-leaf invariant holds (pane_pid stays the claude leaf, pgid == pid)."""
+    pane_cmd = shlex.join(claude_cmd)  # the bare leaf — nothing appended
+    env_flags = ["-e", "_ZO_DOCTOR=0"]
+    for k, v in (extra_env or {}).items():
+        env_flags += ["-e", f"{k}={v}"]  # env only; never appended to the command
+    # Stamp the PROVENANCE marker (@salvo) in the SAME atomic command chain that arms
+    # remain-on-exit: a tmux user-option salvo plants on every session it owns. vent's
+    # allowlist gates on THIS marker (not the salvo-* name alone), so a user's unrelated
+    # `salvo-foo` session is never a kill target. A session option survives pane death, so
+    # it still identifies a dead `remain-on-exit` pane that has no live argv to validate.
+    new_args = [
+        "new-session", "-d", "-P", "-F", "#{pane_id}",
+        "-s", session, "-c", cwd, *env_flags,
+        pane_cmd,
+        ";", "set-option", "-t", session, "remain-on-exit", "on",
+        ";", "set-option", "-t", session, "@salvo", "1",
+    ]
+    cp = run(["tmux", *new_args])
+    if cp.returncode != 0:
+        die(f"tmux new-session failed: {cp.stderr.strip() or cp.stdout.strip()}")
+    pane_id = cp.stdout.strip().splitlines()[0] if cp.stdout.strip() else ""
+    pane_pid = tmux(["list-panes", "-t", session, "-F", "#{pane_pid}"]).strip().splitlines()
+    pane_pid = pane_pid[0] if pane_pid else ""
+    pgid = ps_field(pane_pid, "pgid")
+    return {"tmux": session, "pane": pane_id, "pid": pane_pid, "pgid": pgid}
+
+
+def spawn_grid(session: str, beams: list, cwd: str) -> list:
+    """Fan N beams into a tiled grid that is ONE tmux session (`salvo-<uuid8>`) so a
+    whole fan vents/attaches as a unit, while each pane stays an INDEPENDENT shot.
+
+    Same keystone as spawn_pane: every pane command is the EXACT, trailer-free claude
+    leaf, so each pane_pid is its claude leaf and pgid == pid (a `; sleep`/`&&` trailer
+    would resolve pane_pid to the trailer and silently break vent). beam[0] opens the
+    session; beam[1..] split it; then `select-layout tiled` makes the geometry. Each
+    beam carries its OWN pre-minted facts (sid/extra/prompt) — the grid is only shared
+    geometry, never shared state. Collision-proof: the caller checks `has-session` and
+    treats a nonzero new-session as fatal (no silent attach-to-existing).
+
+    beams: list of {"claude_cmd": [...], **meta}. Returns the same dicts enriched with
+    the captured {pane, pid, pgid} so the caller can record/print each shot."""
+    if not beams:
+        return []
+    out = []
+    first, rest = beams[0], beams[1:]
+    new_args = [
+        "new-session", "-d", "-P", "-F", "#{pane_id}",
+        "-s", session, "-c", cwd, "-e", "_ZO_DOCTOR=0",
+        shlex.join(first["claude_cmd"]),  # the bare leaf — nothing appended
+        ";", "set-option", "-t", session, "remain-on-exit", "on",
+        # one @salvo marker on the grid session covers EVERY beam: split-window panes
+        # join this same session, so the provenance gate sees the whole fan as salvo's.
+        ";", "set-option", "-t", session, "@salvo", "1",
+    ]
+    cp = run(["tmux", *new_args])
+    if cp.returncode != 0:
+        die(f"tmux new-session failed: {cp.stderr.strip() or cp.stdout.strip()}")
+    pane0 = cp.stdout.strip().splitlines()[0] if cp.stdout.strip() else ""
+    out.append({**first, "pane": pane0})
+    for beam in rest:
+        # -d keeps the new pane detached; -P -F captures its pane id. remain-on-exit is
+        # a session option already armed above, so every split inherits dead-pane report.
+        sp = run([
+            "tmux", "split-window", "-d", "-P", "-F", "#{pane_id}",
+            "-t", session, "-c", cwd, "-e", "_ZO_DOCTOR=0",
+            shlex.join(beam["claude_cmd"]),  # bare leaf again
+        ])
+        if sp.returncode != 0:
+            die(f"tmux split-window failed: {sp.stderr.strip() or sp.stdout.strip()}")
+        out.append({**beam, "pane": sp.stdout.strip().splitlines()[0] if sp.stdout.strip() else ""})
+        # re-tile after EACH split so a many-beam fan never runs out of room mid-fan.
+        run(["tmux", "select-layout", "-t", session, "tiled"])
+    # map pane_id -> pane_pid in one shot, then resolve each beam's pgid via ps.
+    pid_by_pane = {}
+    for line in tmux(["list-panes", "-t", session, "-F", "#{pane_id}\t#{pane_pid}"]).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2:
+            pid_by_pane[parts[0]] = parts[1].strip()
+    for beam in out:
+        beam["pid"] = pid_by_pane.get(beam["pane"], "")
+        beam["pgid"] = ps_field(beam["pid"], "pgid")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# charged: distilled-seed delivery (Slice 4)
+#
+# A charged shot is `fresh` (a NEW pre-minted sid) that carries a REAL seed built
+# by the Slice-0-fixed build-seed.js. The whole point is to NEVER fire a fresh shot
+# mislabeled 'charged', so every degraded path here REFUSES rather than degrades.
+# ---------------------------------------------------------------------------
+def latest_seed_candidates(cwd: str) -> list:
+    """Ordered ~/.claude/seeds/<key>-latest.md candidates for a no---from charged.
+    Real seeds are named by PROJECT (e.g. `cockpit-latest.md`), so probe the cwd
+    basename and each repo-key ancestor's basename first, then the full one-way
+    key_from_cwd() as a last resort. Existence is checked by the caller; this only
+    enumerates (de-duped, order-preserving). ONE-WAY: keys never reconstruct a cwd."""
+    names = []
+    cands = [Path(cwd).name]
+    for parent in Path(cwd).parents:
+        cands.append(parent.name)
+    cands.append(key_from_cwd(cwd))
+    seen = set()
+    for c in cands:
+        if c and c not in seen:
+            seen.add(c)
+            names.append(SEEDS_DIR / f"{c}-latest.md")
+    return names
+
+
+def resolve_seed_source(cwd: str, from_prefix: str) -> tuple:
+    """Resolve the seed source per the conservative policy. Returns
+    (kind, value, err):
+      ('thread', <sid>, None)       a source SESSION to build a seed from
+      ('file', <path>, None)        a pre-built ~/.claude/seeds/<key>-latest.md
+      (None, None, <message>)       nothing usable -> caller must REFUSE to fire
+
+    Policy (smallest blast radius first, since 3 SessionStart injectors already stack):
+      1. --from <sid-prefix>  -> exactly ONE resumable thread for THIS repo's keys
+         (reuses lock's matcher: refuses no-match and refuses an ambiguous prefix).
+      2. no --from            -> a pre-built <key>-latest.md if one exists, ELSE the
+         MOST-RECENT prior session (newest lockable thread) built fresh.
+    The matcher/error strings mirror lock so charged behaves like the rest of salvo."""
+    if from_prefix:
+        prefix = from_prefix.strip().lower()
+        if not _is_uuid(prefix) and not re.fullmatch(r"[0-9a-f-]+", prefix):
+            return (None, None, f"'{from_prefix}' is not a uuid prefix")
+        threads = lockable_threads(cwd)
+        matches = [t for t in threads if t["sid"].startswith(prefix)]
+        if len(matches) == 0:
+            return (None, None, f"no resumable thread matches '{from_prefix}' for this "
+                                f"repo to seed from. see `salvo radar --lockable`.")
+        if len(matches) > 1:
+            lines = [f"'{from_prefix}' is ambiguous — matches {len(matches)} threads:"]
+            for t in matches:
+                lines.append(f"  {t['sid']}  ({_rel_age(t.get('mtime'), ms=False)}, "
+                             f"{t.get('branch') or '—'})")
+            return (None, None, "\n".join(lines))
+        return ("thread", matches[0]["sid"], None)
+
+    # no --from: a pre-built latest seed wins (cheapest, already distilled).
+    for cand in latest_seed_candidates(cwd):
+        if cand.is_file() and cand.stat().st_size > 0:
+            return ("file", str(cand), None)
+    # else build from the most-recent prior session in this repo's keys.
+    threads = lockable_threads(cwd)
+    if not threads:
+        return (None, None, f"no seed source for this repo ({key_from_cwd(cwd)}): no "
+                            f"pre-built {SEEDS_DIR}/<key>-latest.md and no prior session "
+                            f"to distill. fire a plain `salvo fresh`, or pass `--from <sid>`.")
+    return ("thread", threads[0]["sid"], None)  # newest-first
+
+
+def build_seed_from_thread(src_sid: str, out_path: Path) -> tuple:
+    """Build a seed from a source session via `build-seed.js --handoff <sid> --out <path>`.
+    Returns (ok, warn): ok is False on ANY degraded outcome (nonzero exit / empty file /
+    the builder's loud DEGRADED raw-jsonl WARN), so the caller can REFUSE to fire a hollow
+    'charged'. warn carries the builder's stderr for the abort message. The builder is a
+    COMMAND PREFIX (SEED_BUILDER) so the smoke test injects a stub via SALVO_SEED_BUILDER."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [*SEED_BUILDER, "--handoff", src_sid, "--out", str(out_path)]
+    try:
+        cp = subprocess.run(
+            cmd, env=SUBPROC_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return (False, f"seed builder failed to run ({cmd[0]}): {e}")
+    stderr = (cp.stderr or "").strip()
+    if cp.returncode != 0:
+        return (False, stderr or f"seed builder exited {cp.returncode}")
+    # The Slice-0 fix makes a degraded render LOUD: a raw-jsonl tail under a 'charged'
+    # shot is worse than no seed, so treat that WARN as a hard refusal (per the slice).
+    if "DEGRADED" in stderr or re.search(r"\bWARN\b", stderr):
+        return (False, f"seed degraded — refusing a hollow charged shot:\n  {stderr}")
+    if not out_path.is_file() or out_path.stat().st_size == 0:
+        return (False, "seed builder produced an empty seed")
+    return (True, stderr)
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+def cmd_fresh(args) -> int:
+    tty = sys.stdout.isatty()
+    cwd = os.getcwd()
+    sid = mint_sid()
+    session = f"salvo-{sid[:8]}"
+    extra = ["--session-id", sid]
+    if args.max_turns is not None:
+        extra += ["--max-turns", str(args.max_turns)]
+    claude_cmd = build_claude_cmd(extra, args.prompt, args)
+    tpath = transcript_path(sid, cwd)
+
+    if args.dry_run:
+        print(color("# salvo fresh — dry run (nothing fired)", "dim", tty=tty))
+        print(f"sid:        {sid}")
+        print(f"tmux:       {session}")
+        print(f"transcript: {tpath}")
+        print(f"pane cmd:   {shlex.join(claude_cmd)}")
+        return 0
+
+    if not have_tmux():
+        die("tmux not found — salvo fires shots into tmux panes")
+    shot = spawn_pane(session, claude_cmd, cwd)
+    record_shot({
+        "sid": sid, "salvo_id": session, "ts": now_iso(), "charge": "fresh",
+        "spread": "laser", "cwd": cwd, "tmux": session, "pane": shot["pane"],
+        "pid": shot["pid"], "pgid": shot["pgid"],
+        "prompt": (args.prompt or "")[:120],
+    })
+    if args.json:
+        print(json.dumps({"sid": sid, "tmux": session, "pane": shot["pane"],
+                          "pid": shot["pid"], "pgid": shot["pgid"],
+                          "transcript": str(tpath)}))
+    else:
+        print(color("🔫 fresh laser away", "green", tty=tty))
+        print(f"   sid    {sid}")
+        print(f"   tmux   {session}   ({color('salvo attach ' + session, 'dim', tty=tty)} via: tmux attach -t {session})")
+        print(f"   vent   salvo vent {sid[:8]}")
+    return 0
+
+
+def cmd_charged(args) -> int:
+    """Fire a fresh laser PRELOADED with a distilled seed (the `charged` charge).
+
+    charged = `fresh` (a NEW pre-minted sid, deterministic transcript path) carrying a
+    REAL seed — never a fresh shot mislabeled 'charged'. So every degraded path REFUSES:
+      * no resolvable seed source (no --from match / no prior session / no <key>-latest)
+      * a nonzero seed-builder exit, an empty seed, or the builder's loud DEGRADED WARN
+    Delivery follows the 8KB split: a small seed rides the pane argv as
+    `--append-system-prompt "$(cat SEED)"` (visible in ps/radar); a big one stays on disk
+    and is handed to the pane env as CLAUDE_SEED_FILE (the inject-seed hook delivers it),
+    so a multi-KB seed never bloats the argv. The launch rides the Slice-1 bare-leaf pane
+    transport, so the charged shot is ventable (pgid == pid) like any other."""
+    tty = sys.stdout.isatty()
+    cwd = os.getcwd()
+
+    kind, value, srcerr = resolve_seed_source(cwd, args.from_sid or "")
+    if srcerr:
+        die(srcerr)
+
+    sid = mint_sid()
+    session = f"salvo-{sid[:8]}"
+    seed_path = STATE_DIR / "seeds" / f"{sid}.md"
+
+    if kind == "file":
+        # A pre-built <key>-latest.md is already a distilled seed; use it in place.
+        seed_path = Path(value)
+        src_label = seed_path.name
+    else:  # 'thread' — build a fresh seed from the source session.
+        src_label = value
+        ok, warn = build_seed_from_thread(value, seed_path)
+        if not ok:
+            # surface the builder's WARN, then ABORT — never fire a hollow charged shot.
+            die(f"charged refuses to fire: {warn}")
+
+    try:
+        seed_bytes = seed_path.stat().st_size
+    except OSError:
+        die(f"charged refuses to fire: seed vanished at {seed_path}")
+    if seed_bytes == 0:
+        die("charged refuses to fire: the resolved seed is empty (no real context to load)")
+
+    # the 8KB split: small -> inline in argv (visible in ps/radar); big -> env file.
+    inline = seed_bytes < SEED_INLINE_MAX
+    extra = ["--session-id", sid]
+    pane_env = {}
+    if inline:
+        seed_text = seed_path.read_text(errors="replace")
+        extra += ["--append-system-prompt", seed_text]
+        delivery = "inline (--append-system-prompt)"
+    else:
+        pane_env["CLAUDE_SEED_FILE"] = str(seed_path)
+        delivery = f"CLAUDE_SEED_FILE={seed_path}"
+    if args.max_turns is not None:
+        extra += ["--max-turns", str(args.max_turns)]
+    claude_cmd = build_claude_cmd(extra, args.prompt, args)
+    tpath = transcript_path(sid, cwd)
+
+    if args.dry_run:
+        print(color("# salvo charged — dry run (nothing fired)", "dim", tty=tty))
+        print(f"sid:        {sid}")
+        print(f"seed src:   {kind}:{src_label}")
+        print(f"seed file:  {seed_path}  ({seed_bytes} bytes)")
+        print(f"delivery:   {delivery}")
+        print(f"tmux:       {session}")
+        print(f"transcript: {tpath}")
+        # the inline seed text can be multi-KB; show only the pane argv shape, not the seed.
+        argv_preview = [*extra]
+        if inline:
+            i = argv_preview.index("--append-system-prompt")
+            argv_preview[i + 1] = f"<seed {seed_bytes}B>"
+        print(f"pane cmd:   {shlex.join([CLAUDE_BIN, *_configured_claude_args(args), *argv_preview] + ([args.prompt] if args.prompt else []))}")
+        return 0
+
+    if not have_tmux():
+        die("tmux not found — salvo fires shots into tmux panes")
+    shot = spawn_pane(session, claude_cmd, cwd, extra_env=pane_env or None)
+    record_shot({
+        "sid": sid, "salvo_id": session, "ts": now_iso(), "charge": "charged",
+        "spread": "laser", "cwd": cwd, "tmux": session, "pane": shot["pane"],
+        "pid": shot["pid"], "pgid": shot["pgid"],
+        "seed": str(seed_path), "seed_src": f"{kind}:{src_label}",
+        "prompt": (args.prompt or "")[:120],
+    })
+    if args.json:
+        print(json.dumps({"sid": sid, "tmux": session, "pane": shot["pane"],
+                          "pid": shot["pid"], "pgid": shot["pgid"],
+                          "seed": str(seed_path), "seed_bytes": seed_bytes,
+                          "delivery": "inline" if inline else "file",
+                          "seed_src": f"{kind}:{src_label}",
+                          "transcript": str(tpath)}))
+    else:
+        print(color("🧠 charged laser away — preloaded with a distilled seed", "green", tty=tty))
+        print(f"   sid    {sid}")
+        print(f"   seed   {seed_path}  ({seed_bytes}B, {delivery})")
+        print(f"   from   {kind}:{src_label}")
+        print(f"   tmux   {session}   (tmux attach -t {session})")
+        print(f"   vent   salvo vent {sid[:8]}")
+    return 0
+
+
+def cmd_continue(args) -> int:
+    tty = sys.stdout.isatty()
+    cwd = os.getcwd()
+    if not has_prior_session(cwd):
+        die(f"no thread to continue in this repo ({key_from_cwd(cwd)}); "
+            f"use `salvo fresh` to start one")
+    session = f"salvo-cont-{mint_sid()[:8]}"
+    # `claude -c` re-enters the most-recent session in cwd. sid is unknown until
+    # the pane resolves it; vent still works (pgid), radar labels it 'continue'.
+    extra = ["-c"]
+    if args.max_turns is not None:
+        extra += ["--max-turns", str(args.max_turns)]
+    claude_cmd = build_claude_cmd(extra, args.prompt, args)
+    if not have_tmux():
+        die("tmux not found — salvo fires shots into tmux panes")
+    shot = spawn_pane(session, claude_cmd, cwd)
+    record_shot({
+        "sid": "", "salvo_id": session, "ts": now_iso(), "charge": "continue",
+        "spread": "laser", "cwd": cwd, "tmux": session, "pane": shot["pane"],
+        "pid": shot["pid"], "pgid": shot["pgid"], "prompt": (args.prompt or "")[:120],
+    })
+    print(color("↩️  continuing most-recent thread", "green", tty=tty))
+    print(f"   tmux   {session}   (tmux attach -t {session})")
+    print(f"   vent   salvo vent {session}")
+    return 0
+
+
+def cmd_lock(args) -> int:
+    """Re-enter (or fork) an existing thread for THIS repo's keys.
+
+    Auto resume-vs-fork by LIVENESS (the one safety call that matters): a LIVE thread
+    is forkable, not resumable-in-place — a second concurrent `--resume` on the same
+    transcript corrupts it. So:
+      live    -> claude --resume <sid> --fork-session  (new id, inherits context,
+                 original untouched)
+      quiesced-> claude --resume <sid>                 (re-enter in place)
+    `--fork` forces a clone even of a quiesced thread. The launch rides the Slice-1
+    bare-leaf pane transport so the fork/resume is ventable (pgid == pid)."""
+    tty = sys.stdout.isatty()
+    cwd = os.getcwd()
+    if args.spray:
+        # Fork is the ONLY charge that composes with spray (resume-in-place into N beams
+        # would mean N concurrent --resume on one transcript -> corruption). spray now
+        # lives in its own verb; route the user there instead of fanning from lock.
+        if not args.fork:
+            die("spray x lock-resume is refused: cannot resume ONE thread into N beams "
+                "(concurrent --resume corrupts the transcript). Use `salvo spray --charge fork`.")
+        die("fan a clone with the spray verb now: "
+            "`salvo spray --charge fork --from <sid-prefix> --targets a,b,c`.")
+
+    prefix = (args.target or "").strip().lower()
+    if not prefix:
+        die("lock needs a <sid-prefix> of a resumable thread (see `salvo radar --lockable`)")
+    if not _is_uuid(prefix) and not re.fullmatch(r"[0-9a-f-]+", prefix):
+        die(f"'{args.target}' is not a uuid prefix")
+
+    threads = lockable_threads(cwd)
+    if not threads:
+        die(f"no lockable threads for this repo ({key_from_cwd(cwd)}); "
+            f"fire one with `salvo fresh`")
+    matches = [t for t in threads if t["sid"].startswith(prefix)]
+    if len(matches) == 0:
+        die(f"no resumable thread matches '{args.target}' for this repo. "
+            f"see `salvo radar --lockable`.")
+    if len(matches) > 1:
+        err(f"salvo: '{args.target}' is ambiguous — matches {len(matches)} threads:")
+        for t in matches:
+            br = t.get("branch") or "—"
+            err(f"  {t['sid']}  ({_rel_age(t.get('mtime'), ms=False)}, {br})")
+        return 1
+
+    target = matches[0]
+    tsid = target["sid"]
+
+    # advisory WARNs (never refuse): a stale or version-mismatched target still locks.
+    age_secs = max(0.0, time.time() - float(target.get("mtime") or 0))
+    if age_secs > STALE_SECS:
+        err(color(f"⚠️  warn: target is stale ({_rel_age(target.get('mtime'), ms=False)} "
+                  f"old) — its context may be cold.", "yellow", tty=tty))
+    tver, rver = target.get("version") or "", claude_version()
+    if tver and rver and tver != rver:
+        err(color(f"⚠️  warn: target was recorded by claude {tver}; running {rver} "
+                  f"(version-mismatched resume).", "yellow", tty=tty))
+
+    live = sid_is_live(tsid)
+    fork = bool(args.fork) or live  # live => must fork; --fork => force a clone
+
+    if fork:
+        # FORK: claude mints a NEW id; we cannot pre-mint it (the keystone bends here
+        # because --fork-session owns id creation). The pane shows no sid (it carries
+        # only --resume <old> --fork-session), so radar labels it by tmux, like
+        # `continue`. The advisory log records the SOURCE sid for provenance.
+        new_label = mint_sid()[:8]
+        session = f"salvo-fork-{new_label}"
+        extra = ["--resume", tsid, "--fork-session"]
+        charge = "lock-fork"
+        why = "live thread" if live and not args.fork else "forced --fork"
+    else:
+        # RESUME-IN-PLACE: re-enter the existing transcript. The sid is KNOWN (it is
+        # the target), so the transcript path is the existing <sid>.jsonl and radar
+        # reads the sid back from the pane's `--resume <sid>` argv.
+        session = f"salvo-lock-{tsid[:8]}"
+        extra = ["--resume", tsid]
+        charge = "lock-resume"
+        why = "quiesced thread"
+
+    if args.max_turns is not None:
+        extra += ["--max-turns", str(args.max_turns)]
+    claude_cmd = build_claude_cmd(extra, args.prompt, args)
+    tpath = transcript_path(tsid, cwd)
+
+    if args.dry_run:
+        print(color(f"# salvo lock — dry run (nothing fired): {charge} ({why})", "dim", tty=tty))
+        print(f"target sid: {tsid}")
+        print(f"tmux:       {session}")
+        print(f"src xscript:{tpath}")
+        print(f"pane cmd:   {shlex.join(claude_cmd)}")
+        return 0
+
+    if not have_tmux():
+        die("tmux not found — salvo fires shots into tmux panes")
+    shot = spawn_pane(session, claude_cmd, cwd)
+    record_shot({
+        "sid": "" if fork else tsid, "salvo_id": session, "ts": now_iso(),
+        "charge": charge, "spread": "laser", "cwd": cwd, "tmux": session,
+        "pane": shot["pane"], "pid": shot["pid"], "pgid": shot["pgid"],
+        "src_sid": tsid, "prompt": (args.prompt or "")[:120],
+    })
+    if args.json:
+        print(json.dumps({
+            "charge": charge, "src_sid": tsid, "forked": fork, "live": live,
+            "tmux": session, "pane": shot["pane"], "pid": shot["pid"],
+            "pgid": shot["pgid"], "transcript": str(tpath),
+        }))
+    else:
+        if fork:
+            print(color(f"🔱 lock fork ({why}) — clone away, original untouched", "green", tty=tty))
+            print(f"   from   {tsid}")
+            print(color("   note   the fork's new id is claude-minted; radar labels it by tmux", "dim", tty=tty))
+        else:
+            print(color(f"🔒 lock resume ({why}) — re-entering in place", "green", tty=tty))
+            print(f"   sid    {tsid}")
+        print(f"   tmux   {session}   (tmux attach -t {session})")
+        print(f"   vent   salvo vent {session}")
+    return 0
+
+
+def _parse_targets(raw: str) -> list:
+    """Split a `--targets a,b,c` string into a clean, de-duped, order-preserving list.
+    Each target is one beam's label (and is appended to the prompt so every beam is a
+    GENUINELY distinct shot, not N copies of one). Commas and/or whitespace separate."""
+    if not raw:
+        return []
+    parts = re.split(r"[,\s]+", raw.strip())
+    seen, out = set(), []
+    for p in parts:
+        p = p.strip()
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def cmd_spray(args) -> int:
+    """Fan one shot per target into a tiled tmux grid (the fireworks).
+
+    spray --targets a,b,c [--charge fresh|fork] [--from <sid>] [-- PROMPT]
+
+    Geometry: ONE collision-proof session `salvo-<uuid8>` (we check has-session and
+    treat a nonzero new-session as fatal — never silently attach to an existing grid)
+    holding N tiled panes, each an INDEPENDENT shot. NO headless transport in v1 (a
+    detached headless spray is a macOS reaper/orphan tar pit — see the design doc).
+
+    CHARGE matrix (mirrors the spread x charge spine):
+      fresh  (default)  each beam = its OWN pre-minted sid, blank-ish mind.
+      fork              fan a CLONE of one source thread (`--from <sid-prefix>`): each
+                        beam is `--resume <src> --fork-session`, so claude mints a new
+                        id per beam and the original is untouched. Fork is the ONLY
+                        charge that composes with spray (per Slice 2's invariant).
+      charged           [Slice 4] preloaded with a real distilled seed. REFUSED here:
+                        firing a fresh shot mislabeled 'charged' is exactly what Slice 4
+                        forbids, so spray refuses charged until the seed builder lands.
+    REFUSED outright: --charge lock-resume — cannot resume ONE thread into N beams
+    (N concurrent --resume on one transcript corrupts it); the message names --fork."""
+    tty = sys.stdout.isatty()
+    cwd = os.getcwd()
+
+    charge = (args.charge or "fresh").lower()
+    # Refuse the unsafe / unbuilt charges in code, not just docs (per the slice spec).
+    if charge in ("lock", "lock-resume", "resume"):
+        die("spray x lock-resume is refused: cannot resume ONE thread into N beams "
+            "(N concurrent --resume corrupts the transcript). Use `--charge fork --from <sid>`.")
+    if charge == "charged":
+        die("spray --charge charged is not available: Slice 4 ships the single charged "
+            "LASER (`salvo charged`), not a charged FAN. Fanning N distinct seeds into N "
+            "beams is out of scope, and salvo refuses to fire a fresh shot mislabeled "
+            "'charged'. Use `salvo charged` for one seeded shot, or `--charge fresh`/`fork` here.")
+    if charge not in ("fresh", "fork"):
+        die(f"unknown --charge '{args.charge}' (spray supports: fresh, fork)")
+
+    targets = _parse_targets(args.targets or "")
+    if not targets:
+        die("spray needs --targets a,b,c (one beam per target)")
+
+    # Cost gate: confirm-before-fire when the fan exceeds SALVO_MAX_SPRAY. As a DEFAULT
+    # (a confirm), not a hard cap — but on a non-TTY (a script / the smoke test) there
+    # is no one to confirm, so refuse unless --yes. MAX_KILL is the absolute backstop.
+    # A dry-run fires nothing, so it is exempt from the confirm (but never the backstop).
+    n = len(targets)
+    if n > MAX_KILL:
+        die(f"refusing to spray {n} beams (> SALVO_MAX_KILL={MAX_KILL}); that is a runaway fan")
+    if n > MAX_SPRAY and not args.yes and not args.dry_run:
+        msg = (f"spray would fire {n} beams (> SALVO_MAX_SPRAY={MAX_SPRAY})")
+        if not tty:
+            die(f"{msg}; re-run with --yes to confirm a large fan")
+        try:
+            ans = input(f"⚠️  {msg}. type 'yes' to fire all {n}: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans != "yes":
+            print("aborted.")
+            return 1
+
+    # FORK charge: resolve exactly one source thread for THIS repo's keys (reuse the
+    # lock machinery so the same refusals/labels apply). Each beam forks it cleanly.
+    src = None
+    if charge == "fork":
+        prefix = (args.from_sid or "").strip().lower()
+        if not prefix:
+            die("spray --charge fork needs --from <sid-prefix> (the thread to fan a clone of); "
+                "see `salvo radar --lockable`")
+        if not _is_uuid(prefix) and not re.fullmatch(r"[0-9a-f-]+", prefix):
+            die(f"'{args.from_sid}' is not a uuid prefix")
+        threads = lockable_threads(cwd)
+        matches = [t for t in threads if t["sid"].startswith(prefix)]
+        if len(matches) == 0:
+            die(f"no resumable thread matches '{args.from_sid}' for this repo. "
+                f"see `salvo radar --lockable`.")
+        if len(matches) > 1:
+            err(f"salvo: '{args.from_sid}' is ambiguous — matches {len(matches)} threads:")
+            for t in matches:
+                err(f"  {t['sid']}  ({_rel_age(t.get('mtime'), ms=False)}, {t.get('branch') or '—'})")
+            return 1
+        src = matches[0]["sid"]
+
+    # Grid name is the keystone collision check: a pre-minted uuid8 is astronomically
+    # unlikely to collide, but we still verify has-session and bail on a nonzero create.
+    grid_uuid = mint_sid()
+    session = f"salvo-{grid_uuid[:8]}"
+    if have_tmux() and run(["tmux", "has-session", "-t", session]).returncode == 0:
+        die(f"grid name collision: tmux already has a session '{session}' (try again)")
+
+    # Build each beam's bare claude leaf. fresh => pre-mint a sid per beam; fork =>
+    # --resume <src> --fork-session (claude mints the forked id, so no --session-id).
+    beams = []
+    base_prompt = args.prompt or ""
+    for tgt in targets:
+        # the target is appended so each beam is a distinct shot (not N identical ones).
+        prompt = f"{base_prompt}\n\n[spray target: {tgt}]".strip() if base_prompt else f"[spray target: {tgt}]"
+        if charge == "fresh":
+            sid = mint_sid()
+            extra = ["--session-id", sid]
+        else:  # fork
+            sid = ""  # forked id is claude-minted, not pre-mintable (keystone bends for forks)
+            extra = ["--resume", src, "--fork-session"]
+        if args.max_turns is not None:
+            extra += ["--max-turns", str(args.max_turns)]
+        beams.append({
+            "target": tgt, "sid": sid, "src_sid": src,
+            "claude_cmd": build_claude_cmd(extra, prompt, args), "prompt": prompt,
+        })
+
+    if args.dry_run:
+        print(color(f"# salvo spray — dry run (nothing fired): {charge} x {n} beams", "dim", tty=tty))
+        print(f"grid:       {session}")
+        if src:
+            print(f"fork src:   {src}")
+        for b in beams:
+            sid_lbl = b["sid"] or "(claude-minted fork id)"
+            print(f"  beam {b['target']:<10} sid {sid_lbl}")
+            print(f"       pane cmd: {shlex.join(b['claude_cmd'])}")
+        return 0
+
+    if not have_tmux():
+        die("tmux not found — salvo fires shots into tmux panes")
+    fired = spawn_grid(session, beams, cwd)
+    for b in fired:
+        record_shot({
+            "sid": b.get("sid") or "", "salvo_id": session, "ts": now_iso(),
+            "charge": "spray-fork" if charge == "fork" else "spray", "spread": "spray",
+            "cwd": cwd, "tmux": session, "pane": b["pane"], "pid": b["pid"],
+            "pgid": b["pgid"], "target": b["target"], "src_sid": src or "",
+            "prompt": (b.get("prompt") or "")[:120],
+        })
+
+    if args.json:
+        print(json.dumps({
+            "charge": "spray-fork" if charge == "fork" else "spray",
+            "grid": session, "src_sid": src,
+            "beams": [{"target": b["target"], "sid": b.get("sid") or "",
+                       "pane": b["pane"], "pid": b["pid"], "pgid": b["pgid"],
+                       "transcript": str(transcript_path(b["sid"], cwd)) if b.get("sid") else ""}
+                      for b in fired],
+        }))
+    else:
+        label = "spray-fork" if charge == "fork" else "spray"
+        print(color(f"🎆 {label} away — {n} beams into one grid", "green", tty=tty))
+        if src:
+            print(f"   from   {src}  (each beam is an independent fork; original untouched)")
+        print(f"   grid   {session}   (salvo attach {grid_uuid[:8]}  |  tmux attach -t {session})")
+        for b in fired:
+            sid = (b["sid"][:8] if b.get("sid") else "—")
+            print(f"   beam   {b['target']:<12} sid {sid:<10} pane {b['pane']}")
+        print(f"   vent   salvo vent --spray {grid_uuid[:8]}   (whole fan)  "
+              f"| salvo vent <sid>  (one beam)")
+    return 0
+
+
+def cmd_attach(args) -> int:
+    """`salvo attach <id>` = tmux attach to a salvo grid/pane session — free fireworks.
+    Resolves a bare uuid8 to `salvo-<id>` (the spray grid name) or accepts a full
+    salvo-* session name. Refuses outside a TTY (tmux attach needs a controlling
+    terminal). This is the only verb that intentionally hands off the terminal."""
+    tty = sys.stdout.isatty()
+    raw = (args.target or "").strip()
+    if not raw:
+        die("attach needs a grid/session id (see `salvo radar`)")
+    if not have_tmux():
+        die("tmux not found")
+    session = raw if raw.startswith("salvo-") else f"salvo-{raw.lstrip('%')}"
+    if run(["tmux", "has-session", "-t", session]).returncode != 0:
+        die(f"no salvo session '{session}' (see `salvo radar`)")
+    if not tty:
+        # nothing to attach to without a controlling terminal; tell the caller the cmd.
+        print(f"tmux attach -t {session}")
+        return 0
+    print(color(f"attaching to {session}  (detach: Ctrl-a d)", "dim", tty=tty))
+    os.execvp("tmux", ["tmux", "attach", "-t", session])
+    return 0  # unreachable
+
+
+def _rel_age(epoch_ms_or_s: float, *, ms: bool) -> str:
+    """Compact relative age (e.g. '3m', '2h', '5d') for display only."""
+    try:
+        t = float(epoch_ms_or_s) / (1000.0 if ms else 1.0)
+    except (TypeError, ValueError):
+        return ""
+    secs = max(0.0, time.time() - t)
+    if secs < 90:
+        return f"{int(secs)}s"
+    if secs < 5400:
+        return f"{int(secs // 60)}m"
+    if secs < 172800:
+        return f"{int(secs // 3600)}h"
+    return f"{int(secs // 86400)}d"
+
+
+def _watch_loop(render_once, interval: float, tty: bool) -> int:
+    """Repaint render_once() every `interval`s until Ctrl-C — the cheapest arcade (a live
+    refresh of the table, zero spray dependency). ANSI cursor-home + clear between frames
+    so the table refreshes in place. TTY-ONLY (a pipe has nothing to repaint; --watch on a
+    non-TTY is refused upstream). Each frame RE-DERIVES state live, so the loop owns zero
+    stale state — kill salvo mid-watch and every shot keeps flying."""
+    try:
+        interval = float(interval)
+    except (TypeError, ValueError):
+        interval = 2.0
+    if not math.isfinite(interval):  # reject inf/nan (`--interval inf` would sleep forever)
+        interval = 2.0
+    interval = min(max(0.5, interval), 3600.0)  # floor: no busy-loop; ceiling: no dead hang
+    try:
+        while True:
+            sys.stdout.write("\033[H\033[2J")  # cursor home + clear screen
+            render_once()
+            stamp = datetime.now().astimezone().strftime("%H:%M:%S")
+            print(color(f"\n  ↻ {stamp}   refresh every {interval:g}s — Ctrl-C to stop", "dim", tty=tty))
+            sys.stdout.flush()
+            time.sleep(interval)
+    except (KeyboardInterrupt, BrokenPipeError):
+        # Ctrl-C or the terminal/pipe going away both mean "stop watching" — exit clean, no
+        # traceback. The shots keep flying (the loop holds no state); resume with salvo radar.
+        try:
+            sys.stdout.write("\n")
+        except OSError:
+            pass
+        return 0
+
+
+def _gather_radar(show_all: bool) -> tuple:
+    """Re-derive radar's rows LIVE (so every --watch frame shows current state). Returns
+    (shots, foreign); foreign is [] unless show_all."""
+    shots = list_salvo_shots()
+    meta = load_shot_meta()
+    for s in shots:
+        m = meta.get(s["sid"], {})
+        s["charge"] = m.get("charge", "?")
+        s["ts"] = m.get("ts", "")
+        s["prompt"] = m.get("prompt", "")
+    foreign = []
+    if show_all:
+        # SECONDARY feed: reconcile by sid — salvo's OWN shots (tmux) win, so a
+        # shot that somehow appears in both is shown once, as the tmux row.
+        own_sids = {s["sid"] for s in shots if s["sid"]}
+        foreign = [f for f in list_foreign_agents() if not (f["sid"] and f["sid"] in own_sids)]
+    return shots, foreign
+
+
+def _radar_render(tty: bool, show_all: bool) -> int:
+    shots, foreign = _gather_radar(show_all)
+    if not shots and not foreign:
+        print(color("radar clear — no salvo shots in flight", "dim", tty=tty))
+        print(color("fire one:  salvo fresh -- \"your prompt\"", "dim", tty=tty))
+        return 0
+    if shots:
+        cstate = {"in-flight": "cyan", "hit": "green", "crash": "red"}
+        print(color(f"{'STATE':<10} {'CHARGE':<9} {'SID':<10} {'TMUX':<20} PROMPT", "bold", tty=tty))
+        for s in shots:
+            st = color(f"{s['state']:<10}", cstate.get(s["state"], "grey"), tty=tty)
+            sid = (s["sid"][:8] if s["sid"] else "—")
+            prompt = (s["prompt"] or "")[:48]
+            print(f"{st} {s['charge']:<9} {sid:<10} {s['tmux']:<20} {color(prompt, 'dim', tty=tty)}")
+    if show_all:
+        _print_foreign(foreign, tty)
+    return 0
+
+
+def cmd_radar(args) -> int:
+    tty = sys.stdout.isatty()
+    if args.lockable:
+        return _radar_lockable(tty, args.json)
+    if args.json or not tty:
+        shots, foreign = _gather_radar(args.all)
+        payload = {"shots": shots, "foreign": foreign} if args.all else shots
+        print(json.dumps(payload, indent=2 if tty else None))
+        return 0
+    if args.watch:
+        return _watch_loop(lambda: _radar_render(tty, args.all), args.interval, tty)
+    return _radar_render(tty, args.all)
+
+
+def _print_foreign(foreign: list, tty: bool) -> None:
+    print()
+    if not foreign:
+        print(color("foreign: none (claude agents --json empty/unavailable)", "dim", tty=tty))
+        return
+    print(color(f"FOREIGN  (claude agents --json — NOT salvo shots; vent needs --force)",
+                "bold", tty=tty))
+    print(color(f"{'CLASS':<14} {'SID':<10} {'PID':<7} {'AGE':<5} CWD", "bold", tty=tty))
+    cclass = {"remote": "red", "spare": "yellow", "foreign-agent": "cyan"}
+    for f in foreign:
+        kc = color(f"{f['kclass']:<14}", cclass.get(f["kclass"], "grey"), tty=tty)
+        sid = (f["sid"][:8] if f["sid"] else "—")
+        age = _rel_age(f.get("started"), ms=True)
+        cwd = (f.get("cwd") or "")[:46]
+        print(f"{kc} {sid:<10} {f['pid']:<7} {age:<5} {color(cwd, 'dim', tty=tty)}")
+
+
+def _radar_lockable(tty: bool, as_json: bool) -> int:
+    cwd = os.getcwd()
+    rows = lockable_threads(cwd)
+    if as_json or not tty:
+        print(json.dumps(rows, indent=2 if tty else None))
+        return 0
+    if not rows:
+        print(color(f"no lockable threads for this repo ({key_from_cwd(cwd)})", "dim", tty=tty))
+        return 0
+    print(color(f"LOCKABLE  (resumable threads for this repo's keys — newest first)",
+                "bold", tty=tty))
+    print(color(f"{'SID':<10} {'AGE':<5} {'BRANCH':<22} CWD", "bold", tty=tty))
+    for r in rows:
+        sid = r["sid"][:8]
+        age = _rel_age(r.get("mtime"), ms=False)
+        branch = (r.get("branch") or "—")[:22]
+        cwd_lbl = (r.get("cwd") or "")[:40]
+        print(f"{sid:<10} {age:<5} {branch:<22} {color(cwd_lbl, 'dim', tty=tty)}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# arcade (Slice 5): one colored row PER SHOT, child jsonl collapsed by sid.
+#
+# The TABLE is arcade. A Textual ship+lasers TUI is a deferred OPTIONAL toy that must
+# degrade to exactly this; the agent-observatory web /arcade route is CUT from scope.
+# `salvo attach <grid>` (the real tmux grid) is already most of the fireworks for free.
+# ---------------------------------------------------------------------------
+def _activity_tint(mtime) -> str:
+    """SOFT recency tint for arcade's ACT column — NOT authoritative (the STATE column is,
+    derived from tmux pane_dead). hot (<1m) green · warm (<1h) cyan · cold/unknown grey."""
+    try:
+        m = float(mtime or 0)
+    except (TypeError, ValueError):
+        return "grey"
+    if m <= 0:
+        return "grey"
+    secs = time.time() - m
+    if secs < 60:
+        return "green"
+    if secs < 3600:
+        return "cyan"
+    return "grey"
+
+
+def _gather_arcade() -> list:
+    """One row PER salvo shot, child transcripts collapsed into the parent by sid. STATE is
+    AUTHORITATIVE from tmux (list_salvo_shots: in-flight/hit/crash); child count + activity
+    mtime are a soft enrichment. Newest-activity first so the busiest shots rise to the top
+    (a shot with no sid / no on-disk activity sorts to the bottom)."""
+    shots = list_salvo_shots()
+    meta = load_shot_meta()
+    base_keys = repo_keys(os.getcwd())  # resolve worktree keys ONCE per pass (one git call)
+    rows = []
+    for s in shots:
+        m = meta.get(s["sid"], {})
+        cwd = m.get("cwd", "")
+        children, newest = shot_activity(s["sid"], cwd, base_keys)
+        rows.append({
+            "sid": s["sid"], "tmux": s["tmux"], "pane": s["pane"],
+            "pid": s["pid"], "pgid": s["pgid"], "dead": s["dead"],
+            "status": s["status"], "state": s["state"],
+            "charge": m.get("charge", "?"), "prompt": m.get("prompt", ""),
+            "cwd": cwd, "children": children, "activity_mtime": newest,
+        })
+    rows.sort(key=lambda r: r.get("activity_mtime") or 0.0, reverse=True)
+    return rows
+
+
+def _arcade_render(tty: bool) -> int:
+    rows = _gather_arcade()
+    if not rows:
+        print(color("arcade empty — no salvo shots in flight", "dim", tty=tty))
+        print(color("fire a fan:  salvo spray --targets a,b,c -- \"work\"", "dim", tty=tty))
+        return 0
+    cstate = {"in-flight": "cyan", "hit": "green", "crash": "red"}
+    print(color(f"{'STATE':<10} {'CHARGE':<10} {'SID':<10} {'CHLD':<5} {'ACT':<5} {'TMUX':<20} PROMPT", "bold", tty=tty))
+    for r in rows:
+        st = color(f"{r['state']:<10}", cstate.get(r["state"], "grey"), tty=tty)
+        sid = (r["sid"][:8] if r["sid"] else "—")
+        chld = str(r["children"]) if r["children"] else "·"
+        act = _rel_age(r["activity_mtime"], ms=False) if r.get("activity_mtime") else "—"
+        prompt = (r["prompt"] or "")[:40]
+        print(f"{st} {r['charge']:<10} {sid:<10} {chld:<5} "
+              f"{color(f'{act:<5}', _activity_tint(r.get('activity_mtime')), tty=tty)} "
+              f"{r['tmux']:<20} {color(prompt, 'dim', tty=tty)}")
+    print(color(f"\n  {len(rows)} shot(s) — child agents/workflows collapsed by sid.  "
+                f"attach: salvo attach <id>  ·  kill all: salvo vent --all", "dim", tty=tty))
+    return 0
+
+
+def cmd_arcade(args) -> int:
+    """The arcade: one colored row per shot, child subagent/workflow jsonl collapsed into
+    the parent by sid, STATE authoritative from tmux (mtime only a soft activity tint).
+    `--watch` is the live refresh loop; on a pipe (or --json) it emits one structured
+    frame. The table IS arcade — a Textual TUI is a deferred toy that degrades to this."""
+    tty = sys.stdout.isatty()
+    if args.json or not tty:
+        print(json.dumps(_gather_arcade(), indent=2 if tty else None))
+        return 0
+    if args.watch:
+        return _watch_loop(lambda: _arcade_render(tty), args.interval, tty)
+    return _arcade_render(tty)
+
+
+def _group_kill(pgid: str, tty: bool) -> bool:
+    """TERM the whole process group, escalate to KILL after a grace window. Returns
+    True if the group is gone afterward.
+
+    macOS recycles a pgid the instant its leader dies, so a probe/signal on a group
+    that is tearing down can raise PermissionError (EPERM) — not just ProcessLookupError
+    — once the id is reassigned to a process we don't own. EPERM means we can no longer
+    cleanly act on THIS group, so treat it like 'gone' and stop (we NEVER widen the
+    target: every os.kill here is the negative pgid we already captured, never broadened).
+    A bare laser hits this window rarely; a spray fan tears N groups down at once, so it
+    surfaces there — but the safe handling is identical, so it lives in the shared path."""
+    if not pgid:
+        return False
+    try:
+        os.kill(-int(pgid), 15)  # SIGTERM to the group
+    except (ProcessLookupError, PermissionError, ValueError):
+        return True
+    deadline = time.time() + GRACE_SECS
+    while time.time() < deadline:
+        try:
+            os.kill(-int(pgid), 0)  # still alive?
+        except (ProcessLookupError, PermissionError):
+            return True  # gone, or pgid recycled out from under us — stop polling
+        time.sleep(0.2)
+    try:
+        os.kill(-int(pgid), 9)  # SIGKILL the group
+    except (ProcessLookupError, PermissionError, ValueError):
+        return True
+    return True
+
+
+def _clear_pane(shot: dict) -> None:
+    """Remove just this shot's tmux pane (a single laser owns its whole session, but a
+    spray BEAM shares a grid with siblings). If the pane is the last one in its session,
+    kill the session; otherwise kill only the pane so the sibling beams keep flying and
+    stay individually ventable. Best-effort: tmux teardown is advisory, never fatal."""
+    sess, pane = shot.get("tmux", ""), shot.get("pane", "")
+    panes = [p for p in tmux(["list-panes", "-t", sess, "-F", "#{pane_id}"]).splitlines() if p.strip()]
+    if pane and len(panes) > 1:
+        tmux(["kill-pane", "-t", pane])  # a grid beam — spare the siblings
+    else:
+        tmux(["kill-session", "-t", sess])
+
+
+def _vent_shot(shot: dict, tty: bool) -> None:
+    pgid = shot.get("pgid")
+    label = shot["sid"][:8] if shot.get("sid") else shot.get("tmux", "?")
+    if shot["dead"] != "0":
+        _clear_pane(shot)
+        print(color(f"   {label}  already exited — cleared pane", "dim", tty=tty))
+        return
+    ok = _group_kill(pgid, tty)
+    _clear_pane(shot)
+    mark = color("vented", "yellow", tty=tty) if ok else color("kill FAILED", "red", tty=tty)
+    print(f"   {label}  {mark}  (pgid {pgid})")
+
+
+def cmd_vent(args) -> int:
+    tty = sys.stdout.isatty()
+
+    if args.force:
+        return _vent_force(args.force, args.yes, tty)
+
+    shots = [s for s in list_salvo_shots()]
+    if not shots:
+        die("no salvo shots to vent (radar is clear)")
+
+    if args.spray:
+        # Kill a whole FAN: every pane of one spray grid (`salvo-<id>`), as a unit.
+        # Resolve a bare uuid8 to the grid session name, or accept a full salvo-* name.
+        raw = args.spray.strip()
+        grid = raw if raw.startswith("salvo-") else f"salvo-{raw.lstrip('%')}"
+        fan = [s for s in shots if s["tmux"] == grid]
+        if not fan:
+            die(f"no salvo spray grid '{grid}' (see `salvo radar`)")
+        live = [s for s in fan if s["dead"] == "0"]
+        if len(live) > MAX_KILL:
+            die(f"refusing to vent {len(live)} beams (> SALVO_MAX_KILL={MAX_KILL})")
+        print(color(f"💨 venting spray grid {grid} ({len(fan)} beams)", "yellow", tty=tty))
+        # group-kill EACH beam's process group FIRST (the panes share one tmux session,
+        # so killing the session per-beam would race the remaining beams' kills); then
+        # clear the whole grid session once.
+        for s in fan:
+            label = s["sid"][:8] if s.get("sid") else (s.get("target") or s["pane"])
+            if s["dead"] != "0":
+                print(color(f"   {label}  already exited", "dim", tty=tty))
+                continue
+            ok = _group_kill(s.get("pgid"), tty)
+            mark = color("vented", "yellow", tty=tty) if ok else color("kill FAILED", "red", tty=tty)
+            print(f"   {label}  {mark}  (pgid {s.get('pgid')})")
+        tmux(["kill-session", "-t", grid])
+        return 0
+
+    if args.all:
+        live = [s for s in shots if s["dead"] == "0"]
+        if len(live) > MAX_KILL:
+            die(f"refusing to vent {len(live)} shots (> SALVO_MAX_KILL={MAX_KILL})")
+        print(color(f"💨 venting all {len(shots)} salvo shots", "yellow", tty=tty))
+        for s in shots:
+            _vent_shot(s, tty)
+        return 0
+
+    if not args.target:
+        die("vent needs a <sid-prefix>, or --all, or --force <pid>")
+    t = args.target.lower()
+    matches = [s for s in shots
+               if (s["sid"] and s["sid"].startswith(t))
+               or s["tmux"].lower() == t
+               or s["tmux"].lower() == f"salvo-{t}"
+               or s["pane"].lstrip("%") == t.lstrip("%")]
+    if len(matches) == 0:
+        die(f"no salvo shot matches '{args.target}'. salvo only vents its own shots "
+            f"(see `salvo radar`). To kill a foreign pid: salvo vent --force <pid>")
+    if len(matches) > 1:
+        err(f"salvo: '{args.target}' matches {len(matches)} shots — be more specific:")
+        for s in matches:
+            err(f"  {s['sid'][:8] or '—'}  {s['tmux']}  ({s['state']})")
+        return 1
+    print(color("💨 vent", "yellow", tty=tty))
+    _vent_shot(matches[0], tty)
+    return 0
+
+
+def _vent_force(pid: str, yes: bool, tty: bool) -> int:
+    argv = ps_field(pid, "command")
+    if not argv:
+        die(f"--force: no process with pid {pid}")
+    if is_protected(argv):
+        die(f"--force REFUSED: pid {pid} is a protected process (spare/remote-control/daemon):\n"
+            f"  {argv}\nsalvo will not kill the shared daemon pool or your phone sessions.")
+    pgid = ps_field(pid, "pgid")
+    print(color(f"⚠️  --force kill of a non-salvo pid {pid} (pgid {pgid}):", "red", tty=tty))
+    print(f"  {argv}")
+    if not yes:
+        try:
+            ans = input("type 'yes' to group-kill: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans != "yes":
+            print("aborted.")
+            return 1
+    ok = _group_kill(pgid, tty)
+    print(color("vented" if ok else "kill FAILED", "yellow" if ok else "red", tty=tty))
+    return 0 if ok else 1
+
+
+def cmd_cheatsheet(_args) -> int:
+    tty = sys.stdout.isatty()
+    b = lambda s: color(s, "bold", tty=tty)
+    d = lambda s: color(s, "dim", tty=tty)
+    print(f"""{b('salvo')} — fire Claude Code sessions like fireworks. {d('spread × charge.')}
+
+  {b('CHARGE')} {d('(how much awareness the shot carries)')}
+    fresh     new id, blank-ish mind        {d('claude --session-id <new>')}
+    continue  pick up the last thread here  {d('claude -c')}
+    charged   preloaded with a seed         {d('… --append-system-prompt "$(seed)"')}
+    lock      re-enter / fork a thread       {d('claude --resume <id> [--fork-session]')}
+
+  {b('SPREAD')} {d('(how many beams)')}
+    laser     one focused shot              {d('1 tmux pane')}
+    spray     a fan, one per target         {d('N tmux panes (a tiled grid)')}
+
+  {b('VERBS')}
+    salvo fresh [--model sonnet] [--effort low] -- "PROMPT"   fire a cold laser
+    salvo charged [--model sonnet] [--from <sid>] -- "P"      fire a seeded laser
+    salvo continue -- "PROMPT"              resume the last thread in this repo
+    salvo spray --targets a,b,c -- "P"      fan N fresh shots into a tiled grid
+    salvo spray --charge fork --from <sid> --targets a,b   {d('fan N forks of one thread')}
+    salvo attach <grid-id>                  {d('tmux-attach to a grid (free fireworks view)')}
+    salvo radar [--json]                    list shots in flight
+    salvo radar --all                       {d('+ FOREIGN shots, classified (spare/remote)')}
+    salvo radar --lockable                  {d('resumable threads for this repo')}
+    salvo radar --watch                     {d('live refresh loop (Ctrl-C to stop)')}
+    salvo arcade [--watch]                  {d('per-shot board; child agents/workflows folded in')}
+    salvo lock <sid-prefix> [--fork]        re-enter a thread {d('(auto fork if live)')}
+    salvo vent <sid-prefix> | --spray <grid-id> | --all   kill a shot / fan / all
+
+  {d('Fire verbs accept --model / --effort; SALVO_CLAUDE_ARGS applies global claude args.')}
+  {d('Mux use: stay in Zellij, inspect with radar/arcade, attach only for the tmux grid.')}
+  {d('Shots run in detached tmux panes — kill salvo and they keep flying.')}
+  {d('Watch the fireworks:  salvo arcade --watch   |   attach a grid:  salvo attach <grid-id>')}
+  {d(f'spray confirms above SALVO_MAX_SPRAY={MAX_SPRAY} beams (--yes to skip).')}
+""")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# arg parsing  (manual `--` split so `-- PROMPT` is verbatim)
+# ---------------------------------------------------------------------------
+def split_prompt(argv: list):
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], " ".join(argv[i + 1:])
+    return argv, ""
+
+
+def add_fire_options(parser) -> None:
+    parser.add_argument("--model", help="Claude model for this shot (e.g. sonnet or claude-sonnet-4-6)")
+    parser.add_argument("--effort", help="Claude effort level for this shot (low, medium, high, xhigh, max)")
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        return cmd_cheatsheet(None)
+
+    pre, prompt = split_prompt(argv)
+
+    p = argparse.ArgumentParser(prog="salvo", add_help=True, description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd")
+
+    pf = sub.add_parser("fresh", help="fire a cold laser (new session in a tmux pane)")
+    pf.add_argument("--dry-run", action="store_true", help="print the argv it would fire, don't fire")
+    pf.add_argument("--json", action="store_true")
+    add_fire_options(pf)
+    pf.add_argument("--max-turns", type=int, default=None)
+
+    pch = sub.add_parser("charged", help="fire a cold laser PRELOADED with a distilled seed")
+    pch.add_argument("--from", dest="from_sid",
+                     help="source sid-prefix to distill the seed from (default: newest prior session)")
+    pch.add_argument("--dry-run", action="store_true", help="print the argv it would fire, don't fire")
+    pch.add_argument("--json", action="store_true")
+    add_fire_options(pch)
+    pch.add_argument("--max-turns", type=int, default=None)
+
+    pc = sub.add_parser("continue", help="resume the most-recent thread in this repo")
+    add_fire_options(pc)
+    pc.add_argument("--max-turns", type=int, default=None)
+
+    pl = sub.add_parser("lock", help="re-enter / fork an existing thread (auto resume-vs-fork)")
+    pl.add_argument("target", nargs="?", help="sid-prefix of a resumable thread (this repo's keys)")
+    pl.add_argument("--fork", action="store_true", help="force a clone even of a quiesced thread")
+    pl.add_argument("--spray", action="store_true", help="fan a clone (Slice 3; refuses resume-into-N)")
+    pl.add_argument("--dry-run", action="store_true", help="print the argv it would fire, don't fire")
+    pl.add_argument("--json", action="store_true")
+    add_fire_options(pl)
+    pl.add_argument("--max-turns", type=int, default=None)
+
+    psp = sub.add_parser("spray", help="fan one shot per target into a tiled tmux grid")
+    psp.add_argument("--targets", help="comma/space-separated beam labels (one shot each)")
+    psp.add_argument("--charge", default="fresh",
+                     help="fresh (default) | fork (needs --from); charged is Slice 4; lock-resume refused")
+    psp.add_argument("--from", dest="from_sid", help="source sid-prefix to fan a fork of (--charge fork)")
+    psp.add_argument("--yes", action="store_true", help="confirm a fan above SALVO_MAX_SPRAY")
+    psp.add_argument("--dry-run", action="store_true", help="print the argv it would fire, don't fire")
+    psp.add_argument("--json", action="store_true")
+    add_fire_options(psp)
+    psp.add_argument("--max-turns", type=int, default=None)
+
+    pa = sub.add_parser("attach", help="tmux-attach to a salvo grid/session (free fireworks view)")
+    pa.add_argument("target", nargs="?", help="grid id (uuid8) or full salvo-* session name")
+
+    pr = sub.add_parser("radar", help="list salvo's live shots")
+    pr.add_argument("--json", action="store_true")
+    pr.add_argument("--all", action="store_true",
+                    help="also list FOREIGN shots (claude agents --json), classified")
+    pr.add_argument("--lockable", action="store_true",
+                    help="enumerate resumable threads for this repo's keys (Slice 2 surface)")
+    pr.add_argument("--watch", action="store_true",
+                    help="live refresh loop (TTY only; Ctrl-C to stop)")
+    pr.add_argument("--interval", type=float, default=2.0,
+                    help="--watch refresh seconds (default 2; floored at 0.5)")
+
+    par = sub.add_parser("arcade", help="one row per shot; child agents/workflows collapsed by sid")
+    par.add_argument("--json", action="store_true")
+    par.add_argument("--watch", action="store_true",
+                     help="live refresh loop (TTY only; Ctrl-C to stop)")
+    par.add_argument("--interval", type=float, default=2.0,
+                     help="--watch refresh seconds (default 2; floored at 0.5)")
+
+    pv = sub.add_parser("vent", help="kill a shot")
+    pv.add_argument("target", nargs="?", help="sid-prefix or tmux session of a salvo shot")
+    pv.add_argument("--all", action="store_true", help="vent every salvo shot")
+    pv.add_argument("--spray", metavar="ID", help="vent a whole spray grid (uuid8 or salvo-* name)")
+    pv.add_argument("--force", metavar="PID", help="kill a non-salvo pid (denylist-guarded)")
+    pv.add_argument("--yes", action="store_true", help="skip the --force confirmation")
+
+    ns = p.parse_args(pre)
+    ns.prompt = prompt
+
+    if ns.cmd == "fresh":
+        return cmd_fresh(ns)
+    if ns.cmd == "charged":
+        return cmd_charged(ns)
+    if ns.cmd == "continue":
+        return cmd_continue(ns)
+    if ns.cmd == "lock":
+        return cmd_lock(ns)
+    if ns.cmd == "spray":
+        return cmd_spray(ns)
+    if ns.cmd == "attach":
+        return cmd_attach(ns)
+    if ns.cmd == "radar":
+        return cmd_radar(ns)
+    if ns.cmd == "arcade":
+        return cmd_arcade(ns)
+    if ns.cmd == "vent":
+        return cmd_vent(ns)
+    return cmd_cheatsheet(None)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
