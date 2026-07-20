@@ -1,0 +1,38 @@
+name: Smoke tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install tmux
+        run: brew install tmux
+
+      - name: Check syntax
+        run: |
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile salvo tools/seed-builder.py
+          sh -n install.sh
+          sh -n tests/test_install.sh
+          sh -n tests/test_seed_builder.sh
+          bash -n tests/test_salvo_smoke.sh
+          bash -n tools/demo-arcade.sh
+
+      - name: Test installer safety
+        run: sh tests/test_install.sh
+
+      - name: Test reference seed builder
+        run: sh tests/test_seed_builder.sh
+
+      - name: Run isolated process-control suite
+        run: bash tests/test_salvo_smoke.sh

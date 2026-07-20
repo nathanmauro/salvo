@@ -1,22 +1,28 @@
-# salvo — plan & build roadmap
+# salvo — original design notebook
 
-`salvo` is a weapons system for Claude Code sessions: fire them like fireworks or
-guided missiles, kill and respawn at will, never do the Ctrl-C → reseed dance
-again. It owns **zero authoritative state** — every live fact is re-derived from
-tmux + on-disk transcripts, so killing salvo mid-flight leaves every shot flying
-(resume with raw `claude --resume <sid>`).
+> [!IMPORTANT]
+> This is the historical build notebook from Salvo's first implementation. It is
+> preserved as a record of an early agentic-development experiment, including its
+> original vocabulary, slice briefs, and machine-specific discoveries. The
+> [README](../README.md) is the current user reference.
 
-Designed via a multi-agent workflow (recon → diverge → score → synthesize →
-red-team → plan → re-plan; 25 agents, grounded against the real `claude` CLI,
-tmux, and transcript store). This doc is the durable seed: a fresh session should
-read it + the `salvo` agent-memory and pick up cold.
+Salvo is a playful tmux control plane for Claude Code sessions: launch them one at
+a time or in labeled fans, carry context forward, observe them, and stop the process
+groups Salvo owns. Live truth is re-derived from tmux and on-disk transcripts; a
+small private log stores advisory display labels.
+
+The notebook records a multi-agent workflow—recon → diverge → score → synthesize →
+red-team → plan → re-plan—using 25 agents grounded against the real `claude` CLI,
+tmux, and transcript store. That is provenance for the experiment, not a quality
+claim.
 
 ---
 
 ## The spine: spread × charge
 
-Not a metaphor — the literal factorization of the `claude` argv. The anime verbs
-are cosmetic labels over a 2×3 flag matrix; rename any without touching the core.
+The original design separated two concerns: how much prior context a shot carries,
+and whether it launches one process or a fan. They are useful axes, but not every
+combination is implemented or safe.
 
 **CHARGE** — how much awareness a shot carries when it leaves the barrel:
 
@@ -24,7 +30,7 @@ are cosmetic labels over a 2×3 flag matrix; rename any without touching the cor
 |------|-------|-----------|
 | `fresh` | new id, blank-ish mind | `claude --session-id <new>` |
 | `continue` | pick up the last thread here | `claude -c` (guarded) |
-| `charged` | preloaded with a distilled seed | `… --append-system-prompt "$(seed)"` |
+| `charged` | preloaded with a distilled seed | `… --append-system-prompt[-file]` |
 | `lock` | re-enter / fork an existing thread | `claude --resume <id> [--fork-session]` |
 
 **SPREAD** — how many beams and their geometry:
@@ -36,7 +42,7 @@ are cosmetic labels over a 2×3 flag matrix; rename any without touching the cor
 
 Plus `radar` (list shots), `vent` (kill), `arcade` (live visualizer).
 
-The keystone: **pre-mint the session id before launch** (`uuidgen`), so the
+The keystone: **pre-mint the session id before launch** (`uuid.uuid4()`), so the
 transcript path `~/.claude/projects/<key>/<sid>.jsonl` is known with no discovery
 handshake. `--session-id` is fresh-spawn ONLY (reuse is a hard error); re-entry
 is always `--resume`.
@@ -55,43 +61,42 @@ is always `--resume`.
    (re-derived live from the `salvo-*` tmux panes). Killing any pid salvo did
    NOT launch needs `--force`, which then runs a denylist
    (`--bg-spare` / `--bg-pty-host` / `--remote-control` / `daemon run`). Reason:
-   `claude agents --json` lists the shared spare-daemon pool AND your
-   phone-driven `--remote-control` sessions, both of which pass a naive
+   `claude agents --json` can list the shared spare-daemon pool and remote-control
+   sessions, both of which pass a naive
    "top-level claude" check. salvo's own captured pgid is the only safe signal.
 4. **Group-kill.** `kill -TERM -<pgid>` (negative = whole group) so a shot's MCP
-   children die with it; escalate `-KILL` after a grace window. Verified: a real
-   shot's group = `claude` + its python MCP child; group-kill leaves 0 orphans.
+   children die with it; escalate `-KILL` after a grace window. The original live
+   verification observed a group containing `claude` + its Python MCP child.
 5. **salvo's own shots are invisible to `claude agents --json`.** Radar is
    tmux-primary for own shots; `agents --json` is a secondary feed for FOREIGN
    shots (Slice 1b) and is the spare/remote hazard surface.
-6. **`--bare` is unavailable here** (fails "Not logged in" under this machine's
-   keychain/OAuth). `fresh` = plain `claude --session-id <sid>`; document that
-   "fresh" means a fresh id, not a hookless mind.
-7. **Headless detached spray is a macOS tar pit** (default `--output-format json`
-   is not reaper-excluded; no `setsid`; stdin-holder leaks orphans). tmux panes
-   are the ONLY spray transport in v1.
+6. **`fresh` means a fresh id, not a hookless mind.** It launches normal Claude,
+   including the user's configured hooks, MCP servers, and project instructions.
+7. **tmux is the only spray transport in v1.** The early headless experiments were
+   not reliable enough to preserve the process-group and cleanup invariants.
 8. **The `claude` binary is injectable** via `$SALVO_CLAUDE_BIN` (the smoke test
-   drives the whole machine with a stub, deterministically, zero real tokens).
+   uses an isolated home and tmux socket with a deterministic stub, spending zero
+   real tokens).
 
 ---
 
-## Status
+## What shipped from the notebook
 
-The full **spread × charge matrix is shipped**, plus the arcade (Slice 5) and the
-polish/launcher (Slice 6) — **salvo is feature-complete**. `tests/test_salvo_smoke.sh` =
-**134/134** (stub-driven, zero real-claude tokens; robust to unrelated salvo sessions on
-the machine).
+The planned slices below shipped as a coherent experimental CLI, including the
+arcade and installer. It is intentionally **not** a full Cartesian matrix: charged
+fan-out and concurrent resume-in-place are unsupported. The self-counting
+`tests/test_salvo_smoke.sh` suite is stub-driven, uses an isolated home and tmux
+socket, and spends zero real-Claude tokens.
 
-- **Slice 0 — build-seed.js renderer fix.** DONE. The dead `claude-sessions --view`
-  (renamed to `agentseq`, silently degraded every uuid seed) now renders via the
-  sibling `extract-session.js`, with a LOUD raw-tail fallback. Lives at
-  `~/.claude/hooks/build-seed.js` live when present; otherwise the standalone
-  `tools/seed-builder.py` reference builder handles charged shots.
+- **Slice 0 — seed renderer.** DONE. A compatible richer local builder is used when
+  present; otherwise the standalone `tools/seed-builder.py` reference builder handles
+  charged shots.
 - **Slice 1 — core firing loop.** DONE. `fresh · continue · radar · vent` + cheat-sheet.
 - **Slice 1b — radar enrichment.** DONE. `radar --all` (foreign shots, classified) + `--lockable`.
 - **Slice 2 — lock.** DONE. Auto resume-vs-fork by liveness.
 - **Slice 3 — spray.** DONE. Tiled tmux grid + `attach` + `vent --spray`. (Also fixed a
-  latent Slice-1 bug: `_group_kill` now catches macOS `PermissionError` on pgid recycle.)
+  latent Slice-1 bug: `_group_kill` now surfaces macOS `PermissionError` without
+  clearing the pane that makes a retry possible.)
 - **Slice 4 — charged.** DONE. Seeded laser; refuses every degraded seed path.
 - **Slice 5 — arcade.** DONE. `radar --watch` (live ~2s ANSI loop, zero spray dependency)
   + `salvo arcade` (one row per shot; child subagent/workflow jsonl collapsed into the
@@ -108,12 +113,15 @@ the machine).
   drags in unrelated `~/`/`~/Developer` sessions); smoke "radar clear" assertions
   scoped to the sandbox's own sids (no longer assume a globally-empty radar).
 
-**All slices shipped.** Optional future toys (Textual ship+lasers TUI; observatory web
-`/arcade`) remain explicitly out of v1 scope — see Slice 5 / the open taste calls below.
+**All historical slices shipped.** Optional toys such as a Textual arcade or web
+observatory remain outside this experiment's current scope.
 
 ---
 
-## Backlog (one slice per fresh session)
+## Historical slice briefs (implemented)
+
+These briefs are kept close to their original planning form, so they read in the
+future tense even though the work above is complete.
 
 ### Slice 1b — radar enrichment (additive)
 Foreign-shot half of radar. Add `claude agents --json` as a SECONDARY source for
@@ -134,7 +142,7 @@ is the only lock that composes with spray. Launch via the Slice-1 bare-leaf pane
 transport so it's ventable.
 
 ### Slice 3 — spray (the fireworks)
-`spray --targets a,b,c [--charge fresh|charged|fork] [-- PROMPT]` into a tiled
+`spray --targets a,b,c [--charge fresh|fork] [-- PROMPT]` into a tiled
 tmux grid. Refuse `--charge lock-resume` ("cannot resume one thread into N
 beams; use --fork"). Collision-proof grid name `salvo-<uuid8>` (check
 `has-session`, treat nonzero `new-session` as fatal). Cost gate as a DEFAULT
@@ -142,12 +150,12 @@ above `SALVO_MAX_SPRAY` (default 4). `vent --spray <id>` kills a whole fan;
 `salvo attach <id>` = `tmux attach` = free fireworks view. NO headless in v1.
 
 ### Slice 4 — charged (broader awareness)
-`charged [--from <uuid>] [-- PROMPT]`: build the seed via
-`node ~/.claude/hooks/build-seed.js --handoff <uuid> --out SEED` (Slice-0-fixed).
+`charged [--from <uuid>] [-- PROMPT]`: build the seed with the configured builder,
+falling back to the shipped `tools/seed-builder.py`.
 Deliver per the 8KB split: `<8KB` → `--append-system-prompt "$(cat SEED)"`;
-`>=8KB` → leave on disk + `CLAUDE_SEED_FILE` (inject-seed hook delivers).
-Conservative seed-source policy (three SessionStart injectors already stack —
-avoid context bloat): no `--from` → try `~/.claude/seeds/<key>-latest.md`, else
+`>=8KB` → Claude's native `--append-system-prompt-file SEED`.
+Conservative seed-source policy: no `--from` → try
+`~/.claude/seeds/<key>-latest.md`, else
 build from the most-recent prior session. **REFUSE to fire if no real seed can
 be built** (never a fresh shot mislabeled "charged"); surface any degraded WARN
 and abort.
@@ -163,13 +171,14 @@ agent-observatory web `/arcade` route is CUT from salvo's scope. `salvo attach`
 (the real tmux grid) is already most of the magic for free.
 
 ### Slice 6 — polish
-`~/bin/salvo` thin launcher (`exec .../salvo "$@"`); ensure the
-no-arg cheat-sheet self-documents. OPTIONAL once the verb surface settles:
-an optional `/salvo` slash command and a fuller `README.md`.
+`install.sh` symlink launcher; ensure the no-arg cheat-sheet self-documents and
+write the full public `README.md`.
 
 ---
 
-## Open taste calls (resolve through use)
+## Original taste calls (historical)
+
+These questions were part of the initial exploration, not a current roadmap.
 
 - **Default surface:** bare `salvo` → arcade TUI (the interface IS the control plane)
   vs the radar table / cheat-sheet (lighter, never blocks on a TUI dep)?
@@ -187,30 +196,31 @@ an optional `/salvo` slash command and a fuller `README.md`.
 | var | default | use |
 |-----|---------|-----|
 | `SALVO_CLAUDE_BIN` | `claude` | injectable claude binary (tests) |
-| `SALVO_STATE_DIR` | `~/.local/state/cockpit/salvo` | advisory `shots.jsonl` |
+| `SALVO_STATE_DIR` | `~/.local/state/salvo` | private advisory labels + generated seeds |
+| `SALVO_LOG_PROMPTS` | `1` | set to `0` to omit prompt snippets from labels |
 | `SALVO_MAX_SPRAY` | `4` | confirm-before-fire threshold (Slice 3) |
 | `SALVO_MAX_KILL` | `24` | runaway-vent backstop |
 | `SALVO_VENT_GRACE` | `3` | seconds before TERM→KILL escalation |
-| `SALVO_DIR` | repo root | override |
 
-## Verified machine facts (load-bearing)
+## Build-time machine snapshot (June 2026; historical)
 
-- `claude` 2.1.159 (`~/.local/bin/claude`), tmux 3.6a (`/opt/homebrew/bin/tmux`),
-  `agentseq` (`~/.local/bin`), `uuidgen` (`/usr/bin`).
+- The initial build used Claude Code 2.1.159 and tmux 3.6a. These versions are a
+  dated snapshot, not current requirements.
+- Fresh session ids are minted with Python's `uuid.uuid4()`.
 - `key_from_cwd('/Users/you/dev/<repo>')`
   reproduces the on-disk key exactly. A git worktree can have TWO keys — the worktree
   key and the derived `-Users-you-dev-<repo>` key — scan both for lockable threads.
 - `tmux new-session -d -P -F '#{pane_id}' -s <s> -c <cwd> -e _ZO_DOCTOR=0
   '<bare claude>' \; set-option -t <s> remain-on-exit on` captures the pane id
   and arms dead-pane reporting atomically; `pgid == pane_pid` for a bare leaf.
-- Real `claude` retains `--session-id <uuid>` in its argv (radar reads it via
-  `ps -o command=`); its group includes a python MCP child; `kill -TERM -<pgid>`
-  removes both, 0 orphans.
+- The observed Claude process retained `--session-id <uuid>` in argv (radar reads
+  it via `ps -o command=`), and its process group included a Python MCP child.
 
-## The session ritual
+## Original session ritual
 
-**End** (slice done): `bash tests/test_salvo_smoke.sh` → `git commit` → Ctrl-D.
-Mid-thought: `/handoff` and keep its launch command.
-**Start**: `cd` to the worktree → `claude` → "Read docs/plan.md; Slices
-0+1 shipped; build Slice N." Once Slice 4 lands: `salvo charged --from <last-sid>
--- "build Slice N"` — salvo seeds its own successor.
+The build intentionally used Salvo to continue building Salvo:
+
+**End:** `bash tests/test_salvo_smoke.sh` → commit → record a handoff.
+
+**Start:** open the worktree, read this notebook, then use
+`salvo charged --from <last-sid> -- "build the next slice"` to seed the successor.

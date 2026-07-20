@@ -1,216 +1,251 @@
-# salvo — a weapons-system CLI for Claude Code sessions
+# salvo
 
-`salvo` fires Claude Code sessions as focused lasers or multi-pane sprays, and can charge
-a new shot with context from an earlier thread. It is built around **spread × charge**:
-how many sessions to launch, and how much prior awareness each one carries.
+**A playful tmux control plane for Claude Code sessions.**
 
-salvo owns **zero authoritative state**. Every live fact is re-derived from detached
-`tmux` panes and Claude's on-disk transcripts, so killing salvo itself does not stop the
-shots it launched.
+Launch one focused session, fan a prompt across a labeled grid, carry context forward
+from an earlier thread, see what is still running, and stop Salvo-owned process groups
+cleanly.
 
-Design rationale and build history are in [`docs/plan.md`](./docs/plan.md). This file is
-the user-facing reference.
+[![Smoke tests](https://github.com/nathanmauro/salvo/actions/workflows/smoke.yml/badge.svg)](https://github.com/nathanmauro/salvo/actions/workflows/smoke.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
----
+<p align="center">
+  <img
+    src="./artifacts/salvo-arcade-demo.gif"
+    width="900"
+    alt="Salvo spraying three isolated fake Claude sessions, monitoring them in Arcade, folding child activity into one shot, and venting the grid."
+  />
+</p>
 
-## Install
+<p align="center"><sub>The real Salvo CLI and tmux process-control path, driven by a fake Claude binary in an isolated temp home. Zero tokens spent.</sub></p>
 
-Requirements: `tmux`, `python3`, and the `claude` CLI on `PATH`. Missing `tmux` is a
-clean precondition error, never a crash.
+> [!NOTE]
+> I started Salvo as a **fun project early in my own agentic-tooling journey**. The
+> shots, sprays, radar, and arcade vocabulary is deliberately theatrical; the process
+> ownership and safety constraints underneath it are real. It is a working personal
+> macOS tool and a snapshot of that learning process—not a production orchestration
+> framework.
 
-Run the installer from this repo:
+Salvo is a single-file Python CLI. tmux owns process lifetime, Claude Code owns
+conversation history, and Salvo coordinates the two. There is no Salvo daemon and no
+authoritative Salvo database: live state is re-derived from tmux and Claude's JSONL
+transcripts. A small private log keeps advisory launch metadata and display labels.
+
+## What it does
+
+- **Launch:** start fresh, continue the latest local thread, preload a distilled seed,
+  or resume/fork a specific thread.
+- **Fan out:** launch labeled, independent shots into one tiled tmux grid.
+- **Observe:** inspect live work with `radar`, the per-shot `arcade`, JSON output, or the
+  actual tmux panes.
+- **Stop:** terminate the complete process group for a Salvo-owned shot, including its
+  MCP children, while leaving unrelated Claude sessions alone.
+
+Modern Claude Code also has built-in background, tmux, agent, and worktree surfaces.
+Salvo is not trying to replace them. Its particular experiment is the combination of
+labeled fan-out, liveness-aware resume/fork behavior, a consolidated arcade view,
+pre-minted session IDs, and provenance-gated process-group cleanup.
+
+## Quick start
+
+Salvo is currently verified on **macOS**. It requires Python 3.9+, `tmux`, and the
+`claude` CLI on `PATH`.
 
 ```bash
+git clone https://github.com/nathanmauro/salvo.git
+cd salvo
+
+# Inspect the exact command without launching Claude or spending tokens.
+./salvo fresh --dry-run -- "review the parser"
+
+# Install a symlink at ~/.local/bin/salvo.
 ./install.sh
-salvo            # prints the spread × charge cheat-sheet
+salvo
 ```
 
-No install needed to try it:
+The installer is idempotent for this checkout and refuses to overwrite an existing
+command. Use `./install.sh --force` only when you intentionally want to replace that
+path. To uninstall, remove the symlink:
 
 ```bash
-./salvo radar
+rm ~/.local/bin/salvo
 ```
-
----
 
 ## The model: spread × charge
 
-salvo is not a metaphor stretched over a script — the anime verbs are cosmetic labels over
-the literal factorization of the `claude` argv: **spread** (how many beams) × **charge**
-(how much awareness a shot carries). `continue` rides alongside the matrix as the
-degenerate "resume the last thread here" charge.
+Salvo grew around two design axes, not a promise that every combination should exist:
 
-**CHARGE** — how much awareness a shot carries when it leaves the barrel:
+| Goal | One session | Fan-out |
+|---|---|---|
+| Start new context | `fresh` | `spray` |
+| Carry a distilled seed | `charged` | intentionally unsupported |
+| Resume or fork existing context | `continue`, `lock` | `spray --charge fork` |
 
-| verb | fires | primitive |
-|------|-------|-----------|
-| `fresh` | a new id, blank-ish mind | `claude --session-id <new>` |
-| `continue` | pick up the last thread in this repo | `claude -c` |
-| `charged` | preloaded with a distilled seed | `… --append-system-prompt "$(seed)"` |
-| `lock` | re-enter, or auto-fork a live thread | `claude --resume <id> [--fork-session]` |
+**Spread** is one shot versus many. The code and historical notes call the one-shot
+geometry a “laser,” but `laser` is not a command. **Charge** is what a shot knows at
+launch. Some combinations are refused on purpose: concurrently resuming one transcript
+into multiple processes can corrupt it, while a charged fan would need an explicit
+per-target seed model.
 
-**SPREAD** — how many beams and their geometry:
+## How it works
 
-| verb | fires | primitive |
-|------|-------|-----------|
-| `laser` | one focused shot | 1 tmux pane |
-| `spray` | a fan, one shot per target | N tmux panes (a tiled grid) |
+```mermaid
+flowchart LR
+    U["Your shell"] --> S["Salvo CLI"]
+    S -->|"launch bare Claude commands"| T["Detached tmux panes"]
+    T --> C["Claude + MCP process groups"]
+    C -->|"write"| J["Claude JSONL transcripts"]
 
-The keystone: salvo **pre-mints the session id** (`uuidgen`) before launch, so the
-transcript path `~/.claude/projects/<key>/<sid>.jsonl` is known with no discovery
-handshake. Every shot is launched as the **bare `claude` leaf** of a detached tmux pane
-(no `; sleep` / `&&` trailer), so the pane's process group is exactly claude + its MCP
-children — which is what makes a clean group-kill possible.
+    T -. "liveness and exit status" .-> O["radar · arcade · attach"]
+    J -. "context and activity" .-> O
+    A["Private advisory labels<br/>shots.jsonl"] -.-> O
+    S --> A
+    S -->|"vent owned process groups"| C
+```
 
----
+Two implementation choices do most of the work:
 
-## Verbs
+1. **Pre-minted IDs.** A fresh shot gets a Python `uuid.uuid4()` before launch, so its
+   transcript path is deterministic without a discovery handshake.
+2. **Bare tmux pane commands.** Each pane runs `claude` directly—no shell trailer—so
+   the pane leader and process-group leader line up. `vent` can signal the group instead
+   of leaving MCP children behind.
+
+Killing the Salvo CLI itself does not kill the detached shots. Run `salvo radar` later
+and Salvo rebuilds the live view from tmux.
+
+## A 60-second tour
 
 ### Fire
 
 ```bash
-salvo fresh -- "investigate the flaky test"      # cold laser: a new session in a tmux pane
-salvo fresh --model sonnet --effort low -- "…"    # same, pinned to Sonnet for this shot
-salvo fresh --dry-run -- "…"                      # print the argv it would fire, fire nothing
-salvo charged -- "keep going"                     # laser PRELOADED with a distilled seed
-salvo charged --from <sid-prefix> -- "…"          # seed from a specific prior thread
-salvo continue -- "and now the next bit"          # resume the most-recent thread in THIS repo
-salvo lock <sid-prefix> -- "…"                    # re-enter a thread; AUTO-FORKS if it's live
-salvo lock <sid-prefix> --fork                    # force a clone (new id, original untouched)
-salvo spray --targets a,b,c -- "triage each"      # fan 3 fresh shots into one tiled grid
-salvo spray --charge fork --from <sid> --targets x,y   # fan N forks of one thread
+salvo fresh -- "investigate the flaky test"
+salvo charged --from <sid-prefix> -- "continue from this distilled context"
+salvo continue -- "pick up the latest thread in this repo"
+salvo lock <sid-prefix> -- "re-enter this thread"
+salvo spray --targets parser,docs,tests -- "review this area"
+salvo spray --charge fork --from <sid-prefix> --targets option-a,option-b
 ```
 
-- All fire verbs (`fresh`, `charged`, `continue`, `lock`, `spray`) accept `--model` and
-  `--effort`, which are forwarded to the launched `claude` command before salvo's own
-  session transport flags. For repeated use, set `SALVO_CLAUDE_ARGS`, e.g.
-  `SALVO_CLAUDE_ARGS='--model sonnet --effort low' salvo spray --targets a,b -- "…"`.
-- **`charged`** builds the seed with the shipped reference builder
-  [`tools/seed-builder.py`](./tools/seed-builder.py), which distills a recent transcript into
-  markdown. If `~/.claude/hooks/build-seed.js` exists, salvo uses that richer builder
-  instead. `SALVO_SEED_BUILDER` overrides both. `charged` **refuses to fire** if no real
-  seed can be produced — there is no hollow "charged" shot. A seed under 8 KB rides the
-  pane argv (`--append-system-prompt`, visible in `ps`); a larger one is handed to the pane
-  environment via `CLAUDE_SEED_FILE` so it never bloats the argv.
-- **`lock`** auto-picks resume-vs-fork by **liveness**: a live thread is forkable, not
-  resumable-in-place (a second concurrent `--resume` on one transcript corrupts it), so a
-  live target becomes `--resume <sid> --fork-session` (a new, claude-minted id; the
-  original is untouched). A quiesced target re-enters in place. It refuses an ambiguous
-  prefix and warns (but still locks) on a stale or version-mismatched target.
-- **`spray`** fans into one collision-proof grid session `salvo-<uuid8>`; each pane is an
-  independent, individually-ventable shot. Fork is the only charge that composes with
-  spray. A fan above `SALVO_MAX_SPRAY` (default 4) confirms before firing.
+All fire commands accept `--model` and `--effort`. `fresh`, `charged`, `lock`, and
+`spray` also support `--dry-run` where applicable.
 
-### Inspect
+`lock` checks whether the selected thread is live. A quiescent thread resumes in place;
+a live thread is forked automatically so two processes never write the same transcript.
+
+`charged` uses the bundled [`tools/seed-builder.py`](./tools/seed-builder.py) unless a
+richer local builder is configured. Small seeds use `--append-system-prompt`; larger
+seeds use Claude's native `--append-system-prompt-file`, so the public install does not
+depend on a private hook.
+
+### Observe
 
 ```bash
-salvo radar                 # salvo's own live shots, re-derived from tmux (in-flight/hit/crash)
-salvo radar --all           # + FOREIGN shots (claude agents --json), classified spare/remote/foreign
-salvo radar --lockable      # resumable threads for this repo's keys (the lock/charged source list)
-salvo radar --watch         # live refresh loop of the radar table (TTY; Ctrl-C to stop)
-salvo arcade                # one row per shot, child agents/workflows collapsed by sid
-salvo arcade --watch        # the live board (the fireworks view, in a table)
-salvo attach <grid-id>      # tmux-attach to a grid/session — the real fireworks, for free
+salvo radar                 # Salvo-owned live shots
+salvo radar --all           # Include classified foreign Claude processes
+salvo radar --lockable      # Threads this repo can resume
+salvo radar --watch         # Refreshing live table
+salvo arcade                # One row per shot; child activity folded into the parent
+salvo arcade --watch
+salvo attach <grid-id>      # Enter the actual tmux grid
 ```
 
-- **`arcade`** is the per-shot board. A single shot fans into many transcript files
-  (subagents and workflows land under `<sid>/`); arcade **collapses all of them into the
-  one parent row by sid** and shows a child count. State is authoritative from tmux pane
-  status; the activity column (`ACT`) is a soft recency tint only. The table *is* arcade —
-  a fancier TUI is a deferred toy that must degrade to exactly this. Add `--json` (or pipe
-  it) for a structured frame.
-- **`--watch`** is the cheapest live view: a ~2 s ANSI refresh loop with zero spray
-  dependency. It needs a TTY; on a pipe both `radar` and `arcade` emit one JSON frame
-  instead of looping.
+When output is piped—or when `--json` is used—`radar` and `arcade` emit structured
+frames instead of starting a watch loop.
 
-### Mux Use
-
-salvo uses detached tmux sessions as its process-control backend. In the normal loop,
-fire shots and inspect them from any shell with `radar` / `arcade`;
-only attach when you want the inner tmux view:
+### Stop
 
 ```bash
-salvo spray --targets a,b --model sonnet -- "compare both paths"
-salvo radar
-salvo arcade
-salvo attach <grid-id>      # enter the tmux grid; detach with Ctrl-a d
+salvo vent <sid-prefix>        # One shot
+salvo vent --spray <grid-id>   # One fan
+salvo vent --all               # Every Salvo-owned shot on this tmux server
 ```
 
-That keeps salvo attach as an on-demand window into the grid, not the control plane
-itself.
+`vent --force <pid>` exists as an expert escape hatch for non-Salvo processes. It is
+denylist-guarded and confirms interactively, but it can still kill the wrong process if
+you give it the wrong PID. It is intentionally not part of the normal workflow.
 
-### Kill
+## Safety and limitations
+
+- **Ownership first.** Salvo stamps each tmux session with an `@salvo` marker. A
+  `salvo-*` name alone is never enough to make a process a normal `vent` target.
+- **Fail visible.** If a process-group kill cannot be attempted, Salvo keeps the pane so
+  `radar` can still see it and a later retry remains possible.
+- **Cost is real.** Detached shots keep running—and spending—after your terminal closes.
+  `spray` confirms above `SALVO_MAX_SPRAY` (default 4); it is a warning, not a budget.
+- **Local state is private, not nonexistent.** `~/.local/state/salvo/shots.jsonl` is an
+  advisory `0600` log. By default it includes up to 120 prompt characters for display;
+  set `SALVO_LOG_PROMPTS=0` to omit prompt snippets. A legacy
+  `~/.local/state/cockpit/salvo/shots.jsonl` is read for compatibility but no longer
+  written.
+- **Command lines are visible locally.** Prompts and small charged seeds can appear in
+  `ps`; Claude transcripts also contain conversation content. Do not put secrets in a
+  prompt or seed.
+- **tmux is the live index.** Wiping the tmux server can blind Salvo while child
+  processes are still winding down. `radar clear` means “no marked Salvo panes,” not
+  “no Claude process exists anywhere.”
+- **macOS only, for now.** Linux process-group behavior has not been verified. This is a
+  local, single-user experiment with no scheduler, token budget, remote control plane,
+  or multi-user isolation.
+
+The candid failure modes are collected in
+[`docs/unsafe-notes.md`](./docs/unsafe-notes.md).
+
+## Testing
+
+The smoke suite uses the real Salvo, tmux, process groups, transcript layout, and vent
+path, but injects a fake Claude binary. It creates its own temporary `HOME` and tmux
+socket, spends zero Claude tokens, and does not touch your live tmux server.
 
 ```bash
-salvo vent <sid-prefix>           # kill one shot (group-kill: claude AND its MCP children)
-salvo vent --spray <grid-id>      # kill a whole fan (every beam of one grid)
-salvo vent --all                  # kill every salvo shot (capped by SALVO_MAX_KILL)
-salvo vent --force <pid> [--yes]  # kill a NON-salvo pid (denylist-guarded; see Safety)
+sh tests/test_install.sh
+sh tests/test_seed_builder.sh
+bash tests/test_salvo_smoke.sh
 ```
 
-`vent` group-kills (`kill -TERM -<pgid>`, the negative pgid = the whole group), then
-escalates to `-KILL` after a grace window.
+The same checks run on a macOS GitHub Actions runner.
 
----
+<details>
+<summary>Re-record the terminal demo</summary>
 
-## Safety invariants
-
-salvo is a tool that kills processes, so its targeting is deliberately conservative:
-
-1. **`vent` is allowlist-primary.** salvo claims a tmux pane as its own only when the
-   session carries salvo's own provenance marker — a `@salvo` tmux user-option salvo
-   stamps at spawn — **not** the `salvo-*` name alone. So an unrelated session you happen
-   to name `salvo-foo` is never a radar or vent target. The marker is a session option, so
-   it still identifies a dead `remain-on-exit` pane that has no live argv left to inspect.
-2. **`--force` is denylist-guarded.** Killing any pid salvo did not launch requires
-   `--force`, which then refuses a protected process — `--bg-spare` / `--bg-pty-host` /
-   `--remote-control` / `daemon run` — so salvo never touches the shared spare-daemon pool
-   or your phone-driven remote-control sessions, both of which would otherwise pass a naive
-   "top-level claude" check.
-3. **Group-kill, no orphans.** A shot's process group is claude + its MCP children;
-   group-kill removes both, verified to leave zero orphans.
-4. **The foreign feed is display-only.** `radar --all` reads `claude agents --json` to make
-   the spare/remote hazard *visible*, classified by each pid's live argv — but those rows
-   are never a vent target without `--force` and its denylist.
-5. **One-way keys.** `key_from_cwd()` locates a project directory; it is never inverted to
-   reconstruct a cwd (the in-file `cwd` field is read for that).
-
-These are exercised by [`tests/test_salvo_smoke.sh`](./tests/test_salvo_smoke.sh) — an
-end-to-end smoke test driven by a **stub** `claude` (injected via `$SALVO_CLAUDE_BIN`), so
-it spends zero real-claude tokens and is robust to unrelated salvo sessions on the machine.
-
-For the flip side — what can go wrong, the sharp edges, and what *not* to do — see the
-[unsafe notes](./docs/unsafe-notes.md) (token burn, machine-wide `vent --all`, `--force`,
-secret leakage via `ps`, tmux-wipe orphans).
-
----
-
-## Environment knobs
-
-| var | default | use |
-|-----|---------|-----|
-| `SALVO_CLAUDE_BIN` | `claude` | the claude binary (injectable for tests) |
-| `SALVO_CLAUDE_ARGS` | empty | extra global `claude` args for fired shots, such as `--model sonnet --effort low`; salvo-owned transport flags like `--session-id` are refused |
-| `SALVO_STATE_DIR` | `~/.local/state/cockpit/salvo` | advisory `shots.jsonl` log |
-| `SALVO_SEEDS_DIR` | `~/.claude/seeds` | pre-built `<key>-latest.md` seed lookup (`charged`) |
-| `SALVO_SEED_BUILDER` | rich `~/.claude/hooks/build-seed.js` if present; else `tools/seed-builder.py` | seed-builder command prefix for `charged` |
-| `SALVO_MAX_SPRAY` | `4` | confirm-before-fire threshold for a fan |
-| `SALVO_MAX_KILL` | `24` | absolute runaway-vent backstop |
-| `SALVO_VENT_GRACE` | `3` | seconds before a vent escalates TERM → KILL |
-| `SALVO_STALE_SECS` | `14d` | lock staleness-WARN threshold (never refuses) |
-| `SALVO_DIR` | repo root | override the resolved repo root |
-
----
-
-## A session loop
+The driver uses the same isolated fake-Claude strategy:
 
 ```bash
-salvo fresh -- "start the work"      # fire
-salvo radar                          # see it in flight
-salvo arcade --watch                 # watch the fan (Ctrl-C to stop watching, shots keep flying)
-salvo lock <sid> -- "pick it back up"  # re-enter (or auto-fork if it's still live)
-salvo vent <sid>                     # kill it cleanly when done
+asciinema rec \
+  --quiet --overwrite --headless --return \
+  --window-size 112x26 --idle-time-limit 1 \
+  --command "bash tools/demo-arcade.sh" \
+  artifacts/salvo-arcade-demo.cast
+
+agg --quiet --theme github-dark --font-size 14 \
+  --cols 112 --rows 26 --speed 1.2 --idle-time-limit 1 \
+  --fps-cap 20 --last-frame-duration 2 \
+  artifacts/salvo-arcade-demo.cast \
+  artifacts/salvo-arcade-demo.gif
 ```
 
-Kill salvo at any point — every shot is a detached tmux pane and keeps running. salvo
-re-derives the whole picture from tmux the next time you ask.
+</details>
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SALVO_CLAUDE_BIN` | `claude` | Claude executable; injectable for tests |
+| `SALVO_CLAUDE_ARGS` | empty | Global Claude arguments such as model and effort |
+| `SALVO_STATE_DIR` | `~/.local/state/salvo` | Private advisory labels and generated seeds |
+| `SALVO_LOG_PROMPTS` | `1` | Set to `0` to omit prompt snippets from the advisory log |
+| `SALVO_SEEDS_DIR` | `~/.claude/seeds` | Pre-built seed lookup |
+| `SALVO_SEED_BUILDER` | bundled builder, or compatible local builder | Seed-builder command prefix |
+| `SALVO_MAX_SPRAY` | `4` | Confirm-before-fire threshold |
+| `SALVO_MAX_KILL` | `24` | Runaway vent/fan backstop |
+| `SALVO_VENT_GRACE` | `3` | Seconds before TERM escalates to KILL |
+| `SALVO_STALE_SECS` | `14d` | Age at which `lock` warns about cold context |
+
+## Project history
+
+The original [`docs/plan.md`](./docs/plan.md) is preserved as a historical build
+notebook. It records the early recon → divergence → scoring → synthesis → red-team
+workflow that shaped Salvo, including the rough edges and machine-specific discoveries.
+The README is the current user reference; the notebook is intentionally the archaeology.
+
+Salvo is MIT licensed. See [`LICENSE`](./LICENSE).

@@ -34,34 +34,39 @@ list — what can go wrong, and what *not* to do.
   for three different projects, `vent --all` takes all three. (The `SALVO_MAX_KILL` backstop
   caps the count, not the blast radius.)
 - **`--force <pid>` kills an arbitrary process.** It is denylist-guarded — it refuses the
-  shared spare-daemon pool, `--bg-pty-host`, phone `--remote-control`, and `daemon run` — but
+  shared spare-daemon pool, `--bg-pty-host`, `--remote-control`, and `daemon run` — but
   the denylist protects the *known-dangerous claude internals only*. It will not stop you
   from `--force`-killing your editor, your database, or a build, if you point it at that pid
   with `--yes`. `--force` is "I know what this pid is" mode.
 - **pgid recycling is real.** macOS reassigns a process-group id the instant its leader dies.
   salvo only ever signals the negative pgid it captured (never broadens the target) and
-  treats `EPERM`/`ESRCH` as "gone," but the window exists. **Do not run salvo as root** —
-  there a recycled-pgid kill could land on something you do own.
+  treats `ESRCH` as gone. `EPERM` is an unconfirmed failure: the pane stays visible for
+  review and retry. The recycle window still exists. **Do not run salvo as root** — there
+  a recycled-pgid kill could land on something you do own.
 
 ## Visibility / state
 
-- **salvo owns zero persisted state — a tmux wipe blinds it.** Every live fact is re-derived
-  from tmux + the provenance marker. If the tmux server restarts or you `tmux kill-server`,
-  `radar` goes blank **but the `claude` processes may keep running as orphans** (until the
-  launchd reaper sweeps them, or you find them with `ps`). Losing the window does not lose the
-  work — it loses your ability to *see* and `vent` it through salvo.
+- **Salvo owns no authoritative persisted state — a tmux wipe blinds it.** Live process
+  state is re-derived from tmux + the provenance marker. If the tmux server restarts or you
+  run `tmux kill-server`, `radar` goes blank **but Claude child processes may still be
+  winding down or orphaned**. Losing the window does not lose the transcript; it loses
+  Salvo's normal ability to *see* and `vent` the process.
 - **The provenance marker is per-session tmux state, set at spawn.** Shots fired by an older
   salvo (before the `@salvo` marker existed) or by a hand-rolled tmux session are invisible
   to radar/vent. That is the safety property — but it means "radar is clear" is not the same
   as "nothing is running."
+- **The label log is advisory but persistent.** `~/.local/state/salvo/shots.jsonl` stores
+  launch labels, including up to 120 prompt characters by default, in a private `0600`
+  file. Set `SALVO_LOG_PROMPTS=0` before firing to omit prompt snippets. Removing the log
+  loses labels, not process control.
 
 ## Secrets / leakage
 
-- **Inline seeds and prompts are visible in `ps` and `radar`.** A `charged` seed under 8 KB
-  rides the pane argv as `--append-system-prompt "$(seed)"`, and your `-- PROMPT` is on the
-  command line. Anything on a process command line is world-readable via `ps` on the machine.
-  **Do not seed or prompt secrets.** (Seeds ≥ 8 KB are handed via the pane environment
-  instead, but environment is also readable for your own processes.)
+- **Inline seeds and prompts are visible to local process inspection.** A `charged` seed
+  under 8 KB rides the pane argv as `--append-system-prompt "$(seed)"`, and your
+  `-- PROMPT` is also on the command line. **Do not seed or prompt secrets.** Seeds at or
+  above 8 KB use Claude's native `--append-system-prompt-file`; the path remains visible,
+  while the seed contents stay out of argv.
 - **`charged` carries forward whatever was in the source thread.** The seed is distilled from
   a prior transcript — stale decisions, wrong paths, or sensitive content from that session
   can ride into the new one. Check what you are seeding from (`salvo radar --lockable`).
@@ -70,14 +75,14 @@ list — what can go wrong, and what *not* to do.
 
 - **`install.sh` mutates your machine.** It symlinks into `~/.local/bin`. The `salvo`
   launcher is a symlink to *your checkout* — move or delete the repo and `salvo` breaks
-  (a dangling symlink on `PATH`).
+  (a dangling symlink on `PATH`). The installer refuses an existing command by default;
+  `--force` explicitly replaces a non-directory collision.
 - **macOS-only, as verified.** The pgid-recycle handling, `/private/var` symlink resolution,
   and the reaper integration were built and tested on macOS. Linux is unverified — the
   group-kill semantics differ enough that you should re-verify before trusting `vent` there.
-- **"fresh" is a fresh *id*, not a hookless mind.** `--bare` is unavailable on this machine
-  (it fails "Not logged in"), so every shot still fires your `SessionStart` hooks and MCP
-  servers. Three context injectors stack on a normal session — a "fresh" shot is not a clean
-  room.
+- **"fresh" is a fresh *id*, not a hookless mind.** It starts Claude normally, so your
+  configured hooks, MCP servers, project instructions, and other startup context still
+  apply. A fresh Salvo shot is not a clean room.
 
 ---
 

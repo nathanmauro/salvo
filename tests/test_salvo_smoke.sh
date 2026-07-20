@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034 # Assertions intentionally consume variables through eval.
 # test_salvo_smoke.sh — end-to-end smoke test for `salvo`.
 #
 # Drives the real tmux/pgid/radar/vent machinery with a STUB claude (injected via
@@ -26,9 +27,15 @@ wait_until(){ for _ in $(seq 1 25); do eval "$1" && return 0; sleep 0.2; done; r
 command -v tmux >/dev/null || { echo "tmux required"; exit 2; }
 
 # --- isolated sandbox ------------------------------------------------------
-TMPCWD="$(mktemp -d)"
-export SALVO_STATE_DIR="$(mktemp -d)"
-export SALVO_SEEDS_DIR="$(mktemp -d)"   # charged: pre-built <key>-latest.md lookup (Slice 4)
+TEST_ROOT="$(mktemp -d)"
+TMPCWD="$TEST_ROOT/work"
+mkdir -p "$TMPCWD" "$TEST_ROOT/home" "$TEST_ROOT/tmux" "$TEST_ROOT/state" "$TEST_ROOT/seeds"
+chmod 0750 "$TEST_ROOT/state"
+export HOME="$TEST_ROOT/home"
+export TMUX_TMPDIR="$TEST_ROOT/tmux"
+unset TMUX
+export SALVO_STATE_DIR="$TEST_ROOT/state"
+export SALVO_SEEDS_DIR="$TEST_ROOT/seeds"   # charged: pre-built <key>-latest.md lookup
 STUB="$TMPCWD/fake-claude"
 SEED_BUILDER_STUB="$TMPCWD/fake-seed-builder"   # charged: injected via SALVO_SEED_BUILDER
 SPARE_PID=""
@@ -60,7 +67,8 @@ cleanup() {
   # path. A beam can outlive its captured pid (macOS recycles a pgid mid-teardown), so a
   # by-pid sweep alone can leak an orphan stub that then pollutes the NEXT run's radar.
   pkill -9 -f "$STUB" 2>/dev/null
-  rm -rf "$TMPCWD" "$SALVO_STATE_DIR" "$PROJDIR"
+  tmux kill-server >/dev/null 2>&1
+  rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
 
@@ -78,10 +86,9 @@ cat > "$STUB" <<'STUB_EOF'
 #   `claude --resume <sid> [--fork-session]` -> the lock transport: keep --resume
 #       in the argv and sleep, so radar reads the sid back (resume-in-place) and a
 #       fork (--fork-session present) deliberately exposes NO sid to radar.
-#   `claude --session-id … --append-system-prompt <seed>` -> the charged transport:
-#       --append-system-prompt is consumed as a PAIR (so a seed value never parses as
-#       args) but the token stays in the live argv, so a charged shot's ps line shows
-#       the inline seed delivery while --session-id is still readable by radar.
+#   `claude --session-id … --append-system-prompt[-file] <seed>` -> charged transport:
+#       both forms are consumed as PAIRS, and their tokens stay in the live argv so
+#       the smoke suite can verify delivery without invoking a real Claude session.
 if [ "${1:-}" = "agents" ]; then
   if [ -n "${SALVO_FAKE_AGENTS:-}" ] && [ -f "$SALVO_FAKE_AGENTS" ]; then
     cat "$SALVO_FAKE_AGENTS"
@@ -97,7 +104,7 @@ while [ $# -gt 0 ]; do
     --session-id) sid="$2"; shift 2;;
     --resume|-r) shift 2;;
     --fork-session) shift;;
-    --append-system-prompt) shift 2;;
+    --append-system-prompt|--append-system-prompt-file) shift 2;;
     --max-turns|--model|--effort|--setting-sources|--mcp-config|--tools|--permission-mode|--name) shift 2;;
     --max-turns=*|--model=*|--effort=*|--setting-sources=*|--mcp-config=*|--tools=*|--permission-mode=*|--name=*) shift;;
     *) shift;;
@@ -117,7 +124,7 @@ export SALVO_CLAUDE_BIN="$STUB"
 # --out <path>` so the smoke test NEVER runs the real node renderer (which reads the
 # real Logseq graph) and spends zero real-claude tokens. $SEED_MODE selects behavior:
 #   small (default) -> write a tiny REAL seed, exit 0            (inline delivery)
-#   big             -> write a >8KB seed, exit 0                 (CLAUDE_SEED_FILE delivery)
+#   big             -> write a >8KB seed, exit 0       (--append-system-prompt-file delivery)
 #   degraded        -> write a seed but emit the loud DEGRADED WARN, exit 0  (charged REFUSES)
 #   fail            -> exit nonzero                              (charged REFUSES)
 #   empty           -> write a 0-byte seed, exit 0              (charged REFUSES)
@@ -170,6 +177,26 @@ TPATH="$(printf '%s' "$OUT" | python3 -c 'import json,sys;print(json.load(sys.st
 PID="$(printf '%s' "$OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["pid"])' 2>/dev/null)"
 check "fresh returned a session id" "[ -n '$SID' ]"
 sleep 1  # let the stub write its transcript
+check "Salvo preserves the mode of an existing custom state directory" \
+  "[ \"\$(stat -f '%Lp' '$SALVO_STATE_DIR')\" = '750' ]"
+check "Salvo writes its advisory log with mode 0600" \
+  "[ \"\$(stat -f '%Lp' '$SALVO_STATE_DIR/shots.jsonl')\" = '600' ]"
+
+DEFAULT_STATE_HOME="$TEST_ROOT/default-state-home"
+mkdir -p "$DEFAULT_STATE_HOME"
+DEFAULT_STATE_RC=0
+env -u SALVO_STATE_DIR HOME="$DEFAULT_STATE_HOME" python3 - "$SALVO" <<'PY' || DEFAULT_STATE_RC=$?
+from importlib.machinery import SourceFileLoader
+import stat
+import sys
+
+salvo = SourceFileLoader("salvo_default_state_test", sys.argv[1]).load_module()
+salvo.record_shot({"sid": "test", "salvo_id": "salvo-test", "pane": "%0"})
+mode = stat.S_IMODE(salvo.STATE_DIR.stat().st_mode)
+assert mode == 0o700, oct(mode)
+assert stat.S_IMODE(salvo.SHOTS_LOG.stat().st_mode) == 0o600
+PY
+check "Salvo creates its default state directory and log privately" "[ '$DEFAULT_STATE_RC' -eq 0 ]"
 
 # --- 1. transcript at deterministic path ----------------------------------
 check "transcript lands at pre-minted deterministic path" "[ -f '$TPATH' ]"
@@ -181,6 +208,20 @@ check "radar lists the shot by sid" "printf '%s' \"\$RADAR\" | grep -q '$SID'"
 check "radar marks it in-flight" "printf '%s' \"\$RADAR\" | grep -q in-flight"
 check "radar exposes model/effort for a live fresh shot" \
   "printf '%s' \"\$RADAR\" | grep -q -- '--model sonnet --effort low --session-id $SID'"
+
+# Prompt labels can be disabled without losing process-control metadata.
+NOLOG_MARKER="salvo-private-prompt-must-not-persist"
+NOLOG_OUT="$(SALVO_LOG_PROMPTS=0 "$SALVO" fresh --json -- "$NOLOG_MARKER")"
+NOLOG_PID="$(printf '%s' "$NOLOG_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["pid"])')"
+NOLOG_TMUX="$(printf '%s' "$NOLOG_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tmux"])')"
+NOLOG_TPATH="$(printf '%s' "$NOLOG_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["transcript"])')"
+CHARGED_PIDS="$CHARGED_PIDS $NOLOG_PID"; CHARGED_SESS="$CHARGED_SESS $NOLOG_TMUX"
+check "SALVO_LOG_PROMPTS=0 omits prompt text from the advisory log" \
+  "! grep -q '$NOLOG_MARKER' '$SALVO_STATE_DIR/shots.jsonl'"
+"$SALVO" vent "$NOLOG_TMUX" >/dev/null 2>&1
+wait_until "! kill -0 '$NOLOG_PID' 2>/dev/null"
+check "a prompt-redacted shot remains normally ventable" "! kill -0 '$NOLOG_PID' 2>/dev/null"
+rm -f "$NOLOG_TPATH"
 
 # --- 1b. radar --lockable enumerates this repo's depth-1 transcripts -------
 # the live fire above wrote $SID.jsonl at depth-1 under the sandbox key; seed a
@@ -263,6 +304,7 @@ check "radar reads the resumed sid back from the --resume argv" "printf '%s' \"\
 # locking the NOW-LIVE thread again must AUTO-FORK (concurrent --resume corrupts) -
 FOUT="$("$SALVO" lock "${OLD_SID:0:8}" --json 2>/dev/null)"
 FORK_PID="$(printf '%s' "$FOUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["pid"])' 2>/dev/null)"
+FORK_TMUX="$(printf '%s' "$FOUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tmux"])' 2>/dev/null)"
 FORK_FORKED="$(printf '%s' "$FOUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["forked"])' 2>/dev/null)"
 FORK_LIVE="$(printf '%s' "$FOUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["live"])' 2>/dev/null)"
 LOCK_PIDS="$LOCK_PIDS $FORK_PID"
@@ -275,9 +317,10 @@ check "the auto-fork pane carries --fork-session" "ps -o command= -p '$FORK_PID'
 FRADAR="$("$SALVO" radar --json 2>/dev/null)"
 FORK_SID_COUNT="$(printf '%s' "$FRADAR" | python3 -c 'import json,sys;print(sum(1 for s in json.load(sys.stdin) if s["sid"]=="'"$OLD_SID"'"))' 2>/dev/null)"
 check "radar shows the parent sid for the RESUME pane only, not the FORK pane" "[ \"\$FORK_SID_COUNT\" = '1' ]"
+check "radar recovers lock-fork metadata by tmux pane when the new sid is unknown" \
+  "[ \"\$(printf '%s' \"\$FRADAR\" | python3 -c 'import json,sys; r=[s for s in json.load(sys.stdin) if s[\"tmux\"]==\"'$FORK_TMUX'\"]; print(r[0][\"charge\"] if r else \"\")')\" = 'lock-fork' ]"
 
 # a lock-fired shot is ventable through the normal salvo path (bare-leaf transport)
-FORK_TMUX="$(printf '%s' "$FOUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tmux"])' 2>/dev/null)"
 LOCK_TMUX="$(printf '%s' "$LOUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tmux"])' 2>/dev/null)"
 "$SALVO" vent "$FORK_TMUX" >/dev/null 2>&1
 sleep 0.5
@@ -295,9 +338,9 @@ check "a lock resume shot is ventable (group-kill clears the leaf)" "! kill -0 '
 "$SALVO" spray >/dev/null 2>&1
 check "spray with no --targets refuses" "[ $? -ne 0 ]"
 "$SALVO" spray --targets a,b --charge charged >/dev/null 2>&1
-check "spray --charge charged refuses (Slice 4 not built; never a fresh shot mislabeled)" "[ $? -ne 0 ]"
+check "spray --charge charged refuses (charged is deliberately single-shot)" "[ $? -ne 0 ]"
 CHG_MSG="$("$SALVO" spray --targets a,b --charge charged 2>&1)"
-check "the charged refusal names Slice 4" "printf '%s' \"\$CHG_MSG\" | grep -qi 'slice 4'"
+check "the charged refusal explains the single-shot boundary" "printf '%s' \"\$CHG_MSG\" | grep -qi 'one seeded'"
 "$SALVO" spray --targets a,b --charge lock-resume >/dev/null 2>&1
 check "spray --charge lock-resume refuses (cannot resume one thread into N beams)" "[ $? -ne 0 ]"
 LR_MSG="$("$SALVO" spray --targets a,b --charge lock-resume 2>&1)"
@@ -352,6 +395,11 @@ check "all 3 beams live in ONE grid tmux session" "[ \"\$(tmux list-panes -t '$S
 SRADAR="$("$SALVO" radar --json 2>/dev/null)"
 check "radar lists all 3 spray beams" "[ \"\$(printf '%s' \"\$SRADAR\" | python3 -c 'import json,sys;print(sum(1 for s in json.load(sys.stdin) if s[\"tmux\"]==\"'\"$SP_GRID\"'\"))')\" = '3' ]"
 check "radar marks the spray beams in-flight" "printf '%s' \"\$SRADAR\" | grep -q in-flight"
+check "radar preserves each spray target as structured metadata" \
+  "[ \"\$(printf '%s' \"\$SRADAR\" | python3 -c 'import json,sys; print(\",\".join(sorted(s[\"target\"] for s in json.load(sys.stdin) if s[\"tmux\"]==\"'$SP_GRID'\")))')\" = 'blue,green,red' ]"
+DISPLAY_PROMPT="$(python3 -c 'from importlib.machinery import SourceFileLoader; m=SourceFileLoader("salvo_test", "'"$SALVO"'").load_module(); print(m.display_prompt("spray work\n\n[spray target: red]", "red", 40))')"
+check "terminal tables flatten multiline spray prompts and lead with the target" \
+  "[ \"\$DISPLAY_PROMPT\" = '[red] spray work' ]"
 # each fresh beam wrote its own deterministic transcript at the pre-minted path
 SP_XOK="$(printf '%s' "$SP_OUT" | python3 -c 'import json,sys,os; b=json.load(sys.stdin)["beams"]; print(all(os.path.isfile(x["transcript"]) for x in b))' 2>/dev/null)"
 check "every fresh spray beam landed a transcript at its pre-minted path" "[ \"\$SP_XOK\" = 'True' ]"
@@ -383,8 +431,8 @@ check "vent --spray group-killed the rest of the fan (all 3 leaves now gone)" "[
 check "vent --spray cleared the grid tmux session" "! tmux has-session -t '$SP_GRID' 2>/dev/null"
 # the original fresh laser ($SID) is still in flight here (vented only in section 4),
 # so assert the GRID's beams are gone from radar, not that radar is globally empty.
-check "no spray-grid beams remain in radar after vent --spray" \
-  "[ \"\$("$SALVO" radar --json | python3 -c 'import json,sys;print(sum(1 for s in json.load(sys.stdin) if s[\"tmux\"]==\"'\"$SP_GRID\"'\"))')\" = '0' ]"
+SP_GRID_ROWS="$("$SALVO" radar --json | python3 -c 'import json,sys;print(sum(1 for s in json.load(sys.stdin) if s["tmux"]=="'"$SP_GRID"'"))')"
+check "no spray-grid beams remain in radar after vent --spray" "[ \"\$SP_GRID_ROWS\" = '0' ]"
 "$SALVO" vent --spray "$SP_GID8" >/dev/null 2>&1
 check "vent --spray on a gone grid refuses (nothing to vent)" "[ $? -ne 0 ]"
 
@@ -435,6 +483,24 @@ check "vented shot's leaf process is gone (group-kill worked)" "! kill -0 '$PID'
 # robust even if unrelated salvo sessions exist on the machine (radar is machine-global).
 wait_until "! \"$SALVO\" radar --json | grep -q '$SID'"
 check "vented laser is gone from radar (own shot drained)" "! \"$SALVO\" radar --json | grep -q '$SID'"
+
+python3 - "$SALVO" >/dev/null <<'PY'
+from importlib.machinery import SourceFileLoader
+import sys
+
+salvo = SourceFileLoader("salvo_vent_test", sys.argv[1]).load_module()
+salvo._clear_pane = lambda shot: (_ for _ in ()).throw(AssertionError("pane was cleared"))
+shot = {"sid": "", "tmux": "salvo-test", "pane": "%1", "dead": "0", "pgid": ""}
+assert salvo._vent_shot(shot, False) is False
+
+def denied(*_args, **_kwargs):
+    raise PermissionError("test EPERM")
+
+salvo.os.kill = denied
+shot["pgid"] = "12345"
+assert salvo._vent_shot(shot, False) is False
+PY
+check "a missing or unconfirmed group kill retains its pane for radar and retry" "[ $? -eq 0 ]"
 
 # --- 1b. radar --all classifies FOREIGN shots by their LIVE argv -----------
 # own shots are clear now, so the foreign feed is asserted in isolation. spawn
@@ -531,8 +597,8 @@ check "charged dry-run pane cmd carries --session-id (a NEW pre-minted id, not t
 check "charged dry-run redacts the seed text from the pane cmd (never dumps the seed)" \
   "printf '%s' \"\$DRY_CHG\" | grep -q '<seed [0-9]*B>'"
 DRY_CHG_BIG="$(SEED_MODE=big "$SALVO" charged --from "${OLD_SID:0:8}" --dry-run 2>/dev/null)"
-check "charged dry-run picks CLAUDE_SEED_FILE delivery for a big seed (>=8KB)" \
-  "printf '%s' \"\$DRY_CHG_BIG\" | grep -q 'CLAUDE_SEED_FILE='"
+check "charged dry-run picks native prompt-file delivery for a big seed (>=8KB)" \
+  "printf '%s' \"\$DRY_CHG_BIG\" | grep -q -- '--append-system-prompt-file'"
 
 # pre-built <key>-latest.md wins over building (cheapest, already distilled) -------
 CHG_BN="$(basename "$(pwd -P)")"
@@ -557,6 +623,8 @@ check "charged returned a NEW session id distinct from the source thread" "[ -n 
 check "charged json reports delivery=inline + the source thread" \
   "printf '%s' \"\$CH_OUT\" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"delivery\"]==\"inline\" and d[\"seed_src\"]==\"thread:$OLD_SID\"' 2>/dev/null"
 check "charged seed file actually exists on disk (a real distilled seed)" "[ -s '$CH_SEED' ]"
+check "generated charged seed files are private (mode 0600)" \
+  "[ \"\$(stat -f '%Lp' '$CH_SEED')\" = '600' ]"
 sleep 1
 check "charged transcript lands at the pre-minted deterministic path" "[ -f '$CH_TPATH' ]"
 check "charged path matches the key_from_cwd formula for the NEW sid" "[ '$CH_TPATH' = '$PROJDIR/$CH_SID.jsonl' ]"
@@ -580,8 +648,8 @@ check "charged did NOT relabel any shot as the untouched source sid" \
 wait_until "! kill -0 '$CH_PID' 2>/dev/null"
 check "a charged shot is ventable (group-kill clears the leaf)" "! kill -0 '$CH_PID' 2>/dev/null"
 
-# LIVE FIRE (big seed -> CLAUDE_SEED_FILE): the seed is handed to the pane ENV, NOT the
-# pane command, so the bare-leaf invariant holds (no trailer) and the argv stays clean.
+# LIVE FIRE (big seed -> native prompt-file flag): context stays out of argv while the
+# path is delivered directly to Claude, with no private SessionStart hook dependency.
 CHB_OUT="$(SEED_MODE=big "$SALVO" charged --from "${OLD_SID:0:8}" --json 2>/dev/null)"
 CHB_SID="$(printf '%s' "$CHB_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["sid"])' 2>/dev/null)"
 CHB_PID="$(printf '%s' "$CHB_OUT" | python3 -c 'import json,sys;print(json.load(sys.stdin)["pid"])' 2>/dev/null)"
@@ -593,20 +661,20 @@ check "charged json reports delivery=file for a big seed (>=8KB)" \
   "printf '%s' \"\$CHB_OUT\" | python3 -c 'import json,sys;assert json.load(sys.stdin)[\"delivery\"]==\"file\"' 2>/dev/null"
 sleep 0.5
 check "big-seed charged is still a bare claude leaf (pgid == pid)" "[ -n '$CHB_PID' ] && [ '$CHB_PID' = '$CHB_PGID' ]"
-# the seed path is delivered as the pane ENVIRONMENT (tmux -e), not appended to the command
-check "big seed is delivered via CLAUDE_SEED_FILE in the pane env (not the command)" \
-  "tmux show-environment -t '$CHB_SESS' CLAUDE_SEED_FILE 2>/dev/null | grep -q -- 'CLAUDE_SEED_FILE=$CHB_SEED'"
-check "big-seed charged argv carries NO --append-system-prompt (seed is on disk, not inline)" \
-  "! ps -o command= -p '$CHB_PID' | grep -q -- '--append-system-prompt'"
+check "big seed uses Claude's native --append-system-prompt-file path" \
+  "ps -o command= -p '$CHB_PID' | grep -q -- '--append-system-prompt-file $CHB_SEED'"
+check "big-seed charged no longer relies on CLAUDE_SEED_FILE" \
+  "! tmux show-environment -t '$CHB_SESS' CLAUDE_SEED_FILE 2>/dev/null | grep -q 'CLAUDE_SEED_FILE='"
 "$SALVO" vent "${CHB_SID:0:8}" >/dev/null 2>&1
 wait_until "! kill -0 '$CHB_PID' 2>/dev/null"
 check "the big-seed charged shot is ventable too" "! kill -0 '$CHB_PID' 2>/dev/null"
 
-# spray STILL refuses --charge charged (Slice 4 ships the laser, not a charged FAN) -----
+# spray still refuses --charge charged (charged is a single seeded shot) ----------------
 "$SALVO" spray --targets a,b --charge charged >/dev/null 2>&1
 check "spray --charge charged still refuses (charged is a laser verb, not a fan)" "[ $? -ne 0 ]"
 SPCHG_MSG="$("$SALVO" spray --targets a,b --charge charged 2>&1)"
-check "the spray-charged refusal still names Slice 4" "printf '%s' \"\$SPCHG_MSG\" | grep -qi 'slice 4'"
+check "the spray-charged refusal still explains the single-shot boundary" \
+  "printf '%s' \"\$SPCHG_MSG\" | grep -qi 'one seeded'"
 
 # --- 10. PROVENANCE: an unmarked salvo-* session is NOT a salvo shot ----------
 # Codex P2: vent's allowlist must validate PROVENANCE (salvo's own @salvo marker), not the
