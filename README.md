@@ -6,7 +6,6 @@ Launch one focused session, fan a prompt across a labeled grid, carry context fo
 from an earlier thread, see what is still running, and stop Salvo-owned process groups
 cleanly.
 
-[![Smoke tests](https://github.com/nathanmauro/salvo/actions/workflows/smoke.yml/badge.svg)](https://github.com/nathanmauro/salvo/actions/workflows/smoke.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 <p align="center">
