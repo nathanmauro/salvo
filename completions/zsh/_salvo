@@ -1,0 +1,259 @@
+#compdef salvo
+# Zsh completion for the salvo CLI.
+#
+# Install, from the salvo repo root:
+#   ./install.sh
+# That links ~/.zfunc/_salvo at this file. ~/.zshrc already loads ~/.zfunc.
+#
+# Live targets come from `salvo radar --json` and `salvo radar --lockable --json`.
+# Those are read-only. Do not complete through fresh, charged, lock, spray, or vent.
+
+_salvo_efforts() {
+  local -a efforts
+  efforts=(low medium high xhigh max)
+  _describe -t efforts 'effort' efforts
+}
+
+_salvo_charges() {
+  local -a charges
+  charges=(
+    'fresh:new context in each beam'
+    'fork:fork one existing thread into each beam'
+  )
+  _describe -t charges 'charge' charges
+  if [[ -z $PREFIX ]]; then
+    compstate[insert]=''
+    compstate[list]=list
+  fi
+}
+
+_salvo_models() {
+  local -a models
+  models=(
+    'sonnet:Claude Sonnet alias'
+    'opus:Claude Opus alias'
+    'haiku:Claude Haiku alias'
+  )
+  _describe -t models 'model' models
+}
+
+_salvo_emit() {
+  local kind=$1 out
+  case $kind in
+    lockable) out=$("$_salvo_bin" radar --lockable --json 2>/dev/null) || return 1 ;;
+    *) out=$("$_salvo_bin" radar --json 2>/dev/null) || return 1 ;;
+  esac
+  [[ -n $out ]] || return 1
+  print -r -- "$out" | python3 -c '
+import json, sys
+kind = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+
+def add(rows, seen, key, value, desc):
+    if not value or (key, value) in seen:
+        return
+    seen.add((key, value))
+    rows.append(value + "|||" + desc)
+
+rows = []
+seen = set()
+if kind == "lockable":
+    if not isinstance(data, list):
+        data = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        sid = str(row.get("sid") or "").lower()
+        branch = str(row.get("branch") or "")
+        cwd = str(row.get("cwd") or "")
+        desc = " · ".join(part for part in (branch, cwd) if part)
+        add(rows, seen, "sid", sid[:8], desc)
+else:
+    if isinstance(data, dict):
+        data = data.get("shots") or []
+    if not isinstance(data, list):
+        data = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        sid = str(row.get("sid") or "").lower()
+        tmux = str(row.get("tmux") or "")
+        state = str(row.get("state") or "")
+        short = sid[:8]
+        if kind == "sids":
+            add(rows, seen, "sid", short, " · ".join(part for part in (state, tmux) if part))
+        elif kind == "sessions":
+            add(rows, seen, "tmux", tmux, " · ".join(part for part in (state, short or "no sid") if part))
+        elif kind == "grids":
+            add(rows, seen, "tmux", tmux, " · ".join(part for part in (state, short) if part))
+            if tmux.startswith("salvo-"):
+                add(rows, seen, "grid", tmux[6:], "grid " + tmux)
+for line in rows:
+    sys.stdout.write(line + "\n")
+' "$kind"
+}
+
+_salvo_values() {
+  local kind=$1 tag=$2 label=$3 cap=${4:-0}
+  local -a ids descs shown
+  local line id desc i
+  ids=()
+  descs=()
+  for line in ${(f)"$(_salvo_emit "$kind")"}; do
+    [[ $line == *'|||'* ]] || continue
+    id=${line%%\|\|\|*}
+    desc=${line#*\|\|\|}
+    ids+=("$id")
+    descs+=("$desc")
+  done
+  (( ${#ids} )) || return 1
+  if [[ -z $PREFIX && cap -gt 0 && $#ids -gt cap ]]; then
+    ids=("${(@)ids[1,cap]}")
+    descs=("${(@)descs[1,cap]}")
+  fi
+  for (( i = 1; i <= $#ids; i++ )); do
+    shown+=("${ids[i]}:${descs[i]//:/\\:}")
+  done
+  _describe -t "$tag" -V "$label" shown
+  if [[ -z $PREFIX ]]; then
+    compstate[insert]=''
+    compstate[list]=list
+  fi
+}
+
+_salvo_lockable() { _salvo_values lockable sids 'resumable thread' 40 }
+_salvo_sids() { _salvo_values sids shots 'live shot' 0 }
+_salvo_sessions() { _salvo_values sessions sessions 'tmux session' 0 }
+_salvo_grids() { _salvo_values grids grids 'grid' 0 }
+
+_salvo_shots() {
+  _alternative \
+    'shots:live shot:_salvo_sids' \
+    'sessions:tmux session:_salvo_sessions'
+}
+
+_salvo() {
+  local curcontext="$curcontext" state line bin cmd
+  typeset -A opt_args
+  local -a subcmds
+
+  bin=${words[1]}
+  if [[ $bin != /* ]]; then
+    if [[ -n ${commands[$bin]-} ]]; then
+      bin=${commands[$bin]}
+    else
+      bin=$(whence -p "$bin" 2>/dev/null || true)
+    fi
+  fi
+  [[ -n $bin ]] && bin=${bin:A}
+  if [[ -z $bin || ! -x $bin ]]; then
+    bin=salvo
+  fi
+  typeset -g _salvo_bin=$bin
+
+  subcmds=(
+    'fresh:fire a new session in a tmux pane'
+    'charged:fire a new session preloaded with a distilled seed'
+    'continue:resume the newest thread in this repo'
+    'lock:re-enter or fork an existing thread'
+    'spray:fan one shot per target into a tmux grid'
+    'attach:attach to a salvo grid'
+    'radar:list live shots'
+    'arcade:one row per shot'
+    'vent:stop a salvo-owned shot'
+  )
+
+  if (( CURRENT <= 2 )); then
+    if [[ ${words[2]-} == -* ]]; then
+      _arguments '(- *)'{-h,--help}'[show usage]'
+    else
+      _describe -t commands 'salvo command' subcmds
+    fi
+    return
+  fi
+
+  cmd=${words[2]}
+  words=("${(@)words[2,-1]}")
+  (( CURRENT-- ))
+
+  case $cmd in
+    fresh)
+      _arguments -s \
+        '--model[Claude model for this shot]:model:_salvo_models' \
+        '--effort[Claude effort]:effort:_salvo_efforts' \
+        '--max-turns[turn limit]:count:' \
+        '--dry-run[print the argv it would fire]' \
+        '--json[print JSON]'
+      ;;
+    charged)
+      _arguments -s \
+        '--from[source sid to distill]:sid:_salvo_lockable' \
+        '--model[Claude model for this shot]:model:_salvo_models' \
+        '--effort[Claude effort]:effort:_salvo_efforts' \
+        '--max-turns[turn limit]:count:' \
+        '--dry-run[print the argv it would fire]' \
+        '--json[print JSON]'
+      ;;
+    continue)
+      _arguments -s \
+        '--model[Claude model for this shot]:model:_salvo_models' \
+        '--effort[Claude effort]:effort:_salvo_efforts' \
+        '--max-turns[turn limit]:count:'
+      ;;
+    lock)
+      _arguments -s \
+        '1:sid:_salvo_lockable' \
+        '--fork[force a clone of a quiesced thread]' \
+        '--spray[legacy hint; use the spray command]' \
+        '--model[Claude model for this shot]:model:_salvo_models' \
+        '--effort[Claude effort]:effort:_salvo_efforts' \
+        '--max-turns[turn limit]:count:' \
+        '--dry-run[print the argv it would fire]' \
+        '--json[print JSON]'
+      ;;
+    spray)
+      _arguments -s \
+        '--targets[comma-separated beam labels]:labels:' \
+        '--charge[how each beam is charged]:charge:_salvo_charges' \
+        '--from[source sid for --charge fork]:sid:_salvo_lockable' \
+        '--yes[skip the large-fan confirmation]' \
+        '--model[Claude model for this shot]:model:_salvo_models' \
+        '--effort[Claude effort]:effort:_salvo_efforts' \
+        '--max-turns[turn limit]:count:' \
+        '--dry-run[print the argv it would fire]' \
+        '--json[print JSON]'
+      ;;
+    attach)
+      _arguments '1:grid:_salvo_grids'
+      ;;
+    radar)
+      _arguments -s \
+        '--json[print JSON]' \
+        '--all[include foreign Claude processes]' \
+        '--lockable[list resumable threads for this repo]' \
+        '--watch[refresh until Ctrl-C]' \
+        '--interval[refresh seconds]:seconds:'
+      ;;
+    arcade)
+      _arguments -s \
+        '--json[print JSON]' \
+        '--watch[refresh until Ctrl-C]' \
+        '--interval[refresh seconds]:seconds:'
+      ;;
+    vent)
+      _arguments -s \
+        '1:shot:_salvo_shots' \
+        '--all[vent every salvo shot]' \
+        '--spray[vent one grid]:grid:_salvo_grids' \
+        '--force[kill a non-salvo pid]:pid:' \
+        '--yes[skip the --force confirmation]'
+      ;;
+  esac
+}
+
+# The file defines _salvo and its helpers, so zsh will not run the new
+# function on the load that defines it. Call it once so the first Tab works.
+_salvo "$@"

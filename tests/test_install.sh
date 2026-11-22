@@ -21,11 +21,29 @@ home="$tmp/home"
 mkdir -p "$home"
 HOME="$home" sh "$installer" >/dev/null
 target="$home/.local/bin/salvo"
+completion="$home/.zfunc/_salvo"
+comp_source="$repo_root/completions/zsh/_salvo"
 check "clean install creates a symlink" test -L "$target"
 check "clean install points at this checkout" test "$(readlink "$target")" = "$source"
+check "clean install links zsh completion" test -L "$completion"
+check "completion points at this checkout" test "$(readlink "$completion")" = "$comp_source"
 
 HOME="$home" sh "$installer" >/dev/null
 check "reinstalling the same checkout is idempotent" test "$(readlink "$target")" = "$source"
+check "reinstall leaves the completion link" test "$(readlink "$completion")" = "$comp_source"
+
+rm -f "$completion"
+ln -s "$tmp/other-completion" "$completion"
+if HOME="$home" sh "$installer" >/dev/null 2>&1; then
+  bad "a foreign completion symlink is refused"
+else
+  ok "a foreign completion symlink is refused"
+fi
+check "a refused completion symlink is untouched" test "$(readlink "$completion")" = "$tmp/other-completion"
+check "a refused completion leaves the command link" test "$(readlink "$target")" = "$source"
+
+HOME="$home" sh "$installer" --force >/dev/null
+check "--force replaces a foreign completion symlink" test "$(readlink "$completion")" = "$comp_source"
 
 rm -f "$target"
 printf 'keep me\n' > "$target"

@@ -57,17 +57,20 @@ cd salvo
 # Inspect the exact command without launching Claude or spending tokens.
 ./salvo fresh --dry-run -- "review the parser"
 
-# Install a symlink at ~/.local/bin/salvo.
+# Install a symlink at ~/.local/bin/salvo and zsh completion at ~/.zfunc/_salvo.
 ./install.sh
 salvo
 ```
 
 The installer is idempotent for this checkout and refuses to overwrite an existing
-command. Use `./install.sh --force` only when you intentionally want to replace that
-path. To uninstall, remove the symlink:
+command or completion link. Use `./install.sh --force` only when you intentionally
+want to replace that path. `~/.zshrc` loads `~/.zfunc` before `compinit`; open a new
+shell, then `salvo <Tab>` completes commands. `salvo lock`, `salvo vent`, and
+`salvo attach` complete thread and grid ids from `salvo radar`, which only reads
+tmux and transcripts. To uninstall, remove the symlinks:
 
 ```bash
-rm ~/.local/bin/salvo
+rm ~/.local/bin/salvo ~/.zfunc/_salvo
 ```
 
 ## The model: spread × charge

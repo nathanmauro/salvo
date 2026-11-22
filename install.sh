@@ -9,40 +9,46 @@ case "${1:-}" in
 esac
 
 repo_root=$(CDPATH='' cd "$(dirname "$0")" && pwd)
-bin_dir="$HOME/.local/bin"
-target="$bin_dir/salvo"
-source="$repo_root/salvo"
 
-mkdir -p "$bin_dir"
-chmod +x "$source"
+# Link dest -> source. Refuse to replace a foreign file unless --force.
+# A directory is always refused, including with --force.
+install_link() {
+  label=$1
+  dest=$2
+  src=$3
 
-if [ -d "$target" ] && [ ! -L "$target" ]; then
-  printf 'salvo install refused: %s is a directory\n' "$target" >&2
-  exit 1
-fi
-
-if [ -L "$target" ]; then
-  current=$(readlink "$target")
-  if [ "$current" = "$source" ]; then
-    printf 'salvo already installed: %s -> %s\n' "$target" "$source"
-    exit 0
-  fi
-  if [ "$force" -ne 1 ]; then
-    printf 'salvo install refused: %s already links to %s\n' "$target" "$current" >&2
-    printf 'remove it yourself or re-run with --force\n' >&2
+  mkdir -p "$(dirname "$dest")"
+  if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+    printf '%s install refused: %s is a directory\n' "$label" "$dest" >&2
     exit 1
   fi
-elif [ -e "$target" ]; then
-  if [ "$force" -ne 1 ]; then
-    printf 'salvo install refused: %s already exists\n' "$target" >&2
-    printf 'move it aside or re-run with --force\n' >&2
-    exit 1
+
+  if [ -L "$dest" ]; then
+    current=$(readlink "$dest")
+    if [ "$current" = "$src" ]; then
+      printf '%s already installed: %s -> %s\n' "$label" "$dest" "$src"
+      return 0
+    fi
+    if [ "$force" -ne 1 ]; then
+      printf '%s install refused: %s already links to %s\n' "$label" "$dest" "$current" >&2
+      printf 'remove it yourself or re-run with --force\n' >&2
+      exit 1
+    fi
+  elif [ -e "$dest" ]; then
+    if [ "$force" -ne 1 ]; then
+      printf '%s install refused: %s already exists\n' "$label" "$dest" >&2
+      printf 'move it aside or re-run with --force\n' >&2
+      exit 1
+    fi
   fi
-fi
 
-if [ -L "$target" ] || [ -e "$target" ]; then
-  rm -f "$target"
-fi
-ln -s "$source" "$target"
+  if [ -L "$dest" ] || [ -e "$dest" ]; then
+    rm -f "$dest"
+  fi
+  ln -s "$src" "$dest"
+  printf '%s installed: %s -> %s\n' "$label" "$dest" "$src"
+}
 
-printf 'salvo installed: %s -> %s\n' "$target" "$source"
+chmod +x "$repo_root/salvo"
+install_link salvo "$HOME/.local/bin/salvo" "$repo_root/salvo"
+install_link "salvo completion" "$HOME/.zfunc/_salvo" "$repo_root/completions/zsh/_salvo"
