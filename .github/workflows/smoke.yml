@@ -27,6 +27,11 @@ jobs:
           sh -n tests/test_seed_builder.sh
           bash -n tests/test_salvo_smoke.sh
           bash -n tools/demo-arcade.sh
+          xcrun --sdk macosx swiftc -swift-version 5 -typecheck orbit/Orbit.swift
+          for script in orbit/*.js tests/test_orbit_ui.cjs tools/demo-orbit.cjs; do node --check "$script"; done
+
+      - name: Test Orbit adapters, guarded cleanup and offline export
+        run: python3 -m unittest discover -s tests -p 'test_orbit.py'
 
       - name: Test installer safety
         run: sh tests/test_install.sh

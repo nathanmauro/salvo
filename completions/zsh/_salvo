@@ -155,6 +155,8 @@ _salvo() {
   typeset -g _salvo_bin=$bin
 
   subcmds=(
+    'orbit:open the interactive session map'
+    'tidy:preview herd tidy on the map'
     'fresh:fire a new session in a tmux pane'
     'charged:fire a new session preloaded with a distilled seed'
     'continue:resume the newest thread in this repo'
@@ -180,6 +182,18 @@ _salvo() {
   (( CURRENT-- ))
 
   case $cmd in
+    orbit)
+      _arguments -s \
+        '(--browser --export)--backend[map live sessions]:backend:(herd herdr rex tmux)' \
+        '(--backend --json --export)--browser[open the offline showcase]' \
+        '(--backend --json --browser)--export[save a standalone showcase]:html file:_files' \
+        '(--browser --export)--json[print a live map frame]'
+      ;;
+    tidy)
+      _arguments -s \
+        '--backend[choose the herd backend]:backend:(herd herdr rex)' \
+        '--json[print the preview without opening the window]'
+      ;;
     fresh)
       _arguments -s \
         '--model[Claude model for this shot]:model:_salvo_models' \

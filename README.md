@@ -1,12 +1,86 @@
-# salvo
+# Salvo
 
-**A playful tmux control plane for Claude Code sessions.**
+**A tiny solar system for coding sessions.**
 
-Launch one focused session, fan a prompt across a labeled grid, carry context forward
-from an earlier thread, see what is still running, and stop Salvo-owned process groups
-cleanly.
+Every planet is a project space. Every light around it is a session. Click a planet to
+fly in, press **Space** to scatter a burst of comets, or hit **Tidy** and watch old
+sessions break apart as they spiral into the black hole.
 
-[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+![Salvo Orbit shows six fictional sessions falling into a black hole before the map resets.](./artifacts/salvo-orbit.webp)
+
+## Play it offline
+
+Open [orbit/index.html](./orbit/index.html) from a local checkout in a modern browser.
+The showcase comes with 26 fictional sessions. Everything runs locally, including the
+procedural planets, the WebGL accretion disk, and the optional synthesized soundtrack.
+A Canvas 2D fallback keeps the map usable without WebGL.
+
+```bash
+./salvo orbit                 # Showcase in a Mac window
+./salvo orbit --browser       # Showcase in your browser
+./salvo orbit --export Salvo.html
+```
+
+The export is one self-contained HTML file you can share. It always uses fictional
+sessions and refuses to overwrite an existing file. The browser version needs no
+server, agent accounts, package install, or internet connection.
+
+| Control               | What happens                                                                                         |
+| --------------------- | ---------------------------------------------------------------------------------------------------- |
+| **T**                 | Start or stop a guided tour. In Showcase it includes a Tidy and Restore cycle.                       |
+| **D**                 | Clear six fictional sessions, then press again to restore them. On Herdr or Rex this opens a review. |
+| **Space**             | Fire a visual salvo. It never launches agents, submits prompts, or closes tabs.                      |
+| Click / drag / scroll | Fly to a planet or inspect a light, rotate the system, or zoom.                                      |
+| **/**                 | Find a session by title, space, address, agent or status.                                            |
+| **M** / **P** / **F** | Toggle sound, motion or full screen. Sound starts off.                                               |
+| **0** / **?**         | Return to the system or open the controls.                                                           |
+
+For a hands-free show, press **F**, **M**, then **T**. The controls fade away during
+the showcase tour. Move the pointer or press a key to see them again.
+
+## Map live sessions
+
+The local Mac window uses Python 3.9+, Swift and WebKit. The first run builds a
+small window host with `xcrun swiftc` under `~/Library/Caches/Salvo`. It opens the
+same local files as the browser and adds a narrow bridge to the installed command-line
+tools. Closing the window ends the viewer. There is no Salvo server.
+
+```bash
+salvo orbit --backend herd    # Resolve the current Herdr or Rex backend once
+salvo orbit --backend herdr   # Pin one backend for this view
+salvo orbit --backend rex
+salvo orbit --backend tmux    # Salvo-owned panes from arcade
+salvo tidy                    # Open the configured herd backend at its review screen
+salvo tidy --backend herdr --json
+```
+
+The Herdr and Rex views require the optional local `herd` proxy with its backend and
+JSON commands. The source menu switches views without changing the proxy's configuration.
+Orbit refreshes the list about every 12 seconds. Selecting **View screen** requests text
+for one session. **Focus** goes through `herd focus` and shows any refusal from the
+backend. The tmux view offers a screen preview and an attach command.
+
+### What Tidy really does
+
+**Preview is read-only.** Orbit reads `herd tidy --json` and matches its explicit
+close decisions to current sessions. A finished, idle or exited tab alone never
+qualifies. Review the protected entries, uncheck anything you want to keep, and choose
+**Play preview** to see the effect with the real names. The lights return afterward.
+
+For live cleanup, launch `salvo tidy` **inside a Herdr terminal**. When herd can verify
+the plan, **Close** opens a separate Mac confirmation with the selected names and
+addresses. Orbit checks the plan again and passes only the selected addresses to
+`herd --backend herdr tidy --apply`. It animates only confirmed closures and reports
+skips or failures. Rex supports preview only. The showcase's Restore button applies
+only to fictional sessions.
+
+## The terminal tool
+
+I started Salvo for fun while exploring how coding agents work. The original
+tmux control plane for Claude Code is still here. It can launch one
+session, fan a prompt across a labeled grid, carry context forward, and stop the
+process groups it owns. tmux owns process lifetime and Claude owns conversation
+history. A small private log keeps advisory launch metadata and display labels.
 
 <p align="center">
   <img
@@ -18,19 +92,7 @@ cleanly.
 
 <p align="center"><sub>The real Salvo CLI and tmux process-control path, driven by a fake Claude binary in an isolated temp home. Zero tokens spent.</sub></p>
 
-> [!NOTE]
-> I started Salvo as a **fun project early in my own agentic-tooling journey**. The
-> shots, sprays, radar, and arcade vocabulary is deliberately theatrical; the process
-> ownership and safety constraints underneath it are real. It is a working personal
-> macOS tool and a snapshot of that learning process—not a production orchestration
-> framework.
-
-Salvo is a single-file Python CLI. tmux owns process lifetime, Claude Code owns
-conversation history, and Salvo coordinates the two. There is no Salvo daemon and no
-authoritative Salvo database: live state is re-derived from tmux and Claude's JSONL
-transcripts. A small private log keeps advisory launch metadata and display labels.
-
-## What it does
+### What it does
 
 - **Launch:** start fresh, continue the latest local thread, preload a distilled seed,
   or resume/fork a specific thread.
@@ -45,10 +107,10 @@ Salvo is not trying to replace them. Its particular experiment is the combinatio
 labeled fan-out, liveness-aware resume/fork behavior, a consolidated arcade view,
 pre-minted session IDs, and provenance-gated process-group cleanup.
 
-## Quick start
+## Install the CLI
 
-Salvo is currently verified on **macOS**. It requires Python 3.9+, `tmux`, and the
-`claude` CLI on `PATH`.
+The terminal launcher is verified on **macOS** with Python 3.9+, `tmux`, and the
+`claude` CLI on `PATH`. You can install the command and use Orbit without Claude.
 
 ```bash
 git clone https://github.com/nathanmauro/salvo.git
@@ -59,7 +121,7 @@ cd salvo
 
 # Install a symlink at ~/.local/bin/salvo and zsh completion at ~/.zfunc/_salvo.
 ./install.sh
-salvo
+salvo orbit
 ```
 
 The installer is idempotent for this checkout and refuses to overwrite an existing
@@ -77,11 +139,11 @@ rm ~/.local/bin/salvo ~/.zfunc/_salvo
 
 Salvo grew around two design axes, not a promise that every combination should exist:
 
-| Goal | One session | Fan-out |
-|---|---|---|
-| Start new context | `fresh` | `spray` |
-| Carry a distilled seed | `charged` | intentionally unsupported |
-| Resume or fork existing context | `continue`, `lock` | `spray --charge fork` |
+| Goal                            | One session        | Fan-out                   |
+| ------------------------------- | ------------------ | ------------------------- |
+| Start new context               | `fresh`            | `spray`                   |
+| Carry a distilled seed          | `charged`          | intentionally unsupported |
+| Resume or fork existing context | `continue`, `lock` | `spray --charge fork`     |
 
 **Spread** is one shot versus many. The code and historical notes call the one-shot
 geometry a “laser,” but `laser` is not a command. **Charge** is what a shot knows at
@@ -186,7 +248,7 @@ you give it the wrong PID. It is intentionally not part of the normal workflow.
 - **tmux is the live index.** Wiping the tmux server can blind Salvo while child
   processes are still winding down. `radar clear` means “no marked Salvo panes,” not
   “no Claude process exists anywhere.”
-- **macOS only, for now.** Linux process-group behavior has not been verified. This is a
+- **The native launcher targets macOS.** Linux process-group behavior has not been verified. This is a
   local, single-user experiment with no scheduler, token budget, remote control plane,
   or multi-user isolation.
 
@@ -200,12 +262,30 @@ path, but injects a fake Claude binary. It creates its own temporary `HOME` and 
 socket, spends zero Claude tokens, and does not touch your live tmux server.
 
 ```bash
+python3 -m unittest discover -s tests -p 'test_orbit.py'
 sh tests/test_install.sh
 sh tests/test_seed_builder.sh
 bash tests/test_salvo_smoke.sh
 ```
 
-The same checks run on a macOS GitHub Actions runner.
+The same checks run on a macOS GitHub Actions runner. The Orbit tests simulate
+herd responses, including a changed session, a partial failure and an empty selection.
+
+<details>
+<summary>Test and record the Orbit showcase</summary>
+
+For the optional browser test, make `playwright-core` and its WebKit build available to
+Node. The recording also needs `ffmpeg` and `img2webp`. It uses the offline showcase,
+renders its audio without a microphone, and writes the preview and movie under
+`tmp/orbit-demo/`.
+
+```bash
+node tests/test_orbit_ui.cjs
+node tools/demo-orbit.cjs
+cp tmp/orbit-demo/salvo-orbit.webp artifacts/salvo-orbit.webp
+```
+
+</details>
 
 <details>
 <summary>Re-record the terminal demo</summary>
@@ -230,18 +310,18 @@ agg --quiet --theme github-dark --font-size 14 \
 
 ## Configuration
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `SALVO_CLAUDE_BIN` | `claude` | Claude executable; injectable for tests |
-| `SALVO_CLAUDE_ARGS` | empty | Global Claude arguments such as model and effort |
-| `SALVO_STATE_DIR` | `~/.local/state/salvo` | Private advisory labels and generated seeds |
-| `SALVO_LOG_PROMPTS` | `1` | Set to `0` to omit prompt snippets from the advisory log |
-| `SALVO_SEEDS_DIR` | `~/.claude/seeds` | Pre-built seed lookup |
-| `SALVO_SEED_BUILDER` | bundled builder, or compatible local builder | Seed-builder command prefix |
-| `SALVO_MAX_SPRAY` | `4` | Confirm-before-fire threshold |
-| `SALVO_MAX_KILL` | `24` | Runaway vent/fan backstop |
-| `SALVO_VENT_GRACE` | `3` | Seconds before TERM escalates to KILL |
-| `SALVO_STALE_SECS` | `14d` | Age at which `lock` warns about cold context |
+| Variable             | Default                                      | Purpose                                                  |
+| -------------------- | -------------------------------------------- | -------------------------------------------------------- |
+| `SALVO_CLAUDE_BIN`   | `claude`                                     | Claude executable; injectable for tests                  |
+| `SALVO_CLAUDE_ARGS`  | empty                                        | Global Claude arguments such as model and effort         |
+| `SALVO_STATE_DIR`    | `~/.local/state/salvo`                       | Private advisory labels and generated seeds              |
+| `SALVO_LOG_PROMPTS`  | `1`                                          | Set to `0` to omit prompt snippets from the advisory log |
+| `SALVO_SEEDS_DIR`    | `~/.claude/seeds`                            | Pre-built seed lookup                                    |
+| `SALVO_SEED_BUILDER` | bundled builder, or compatible local builder | Seed-builder command prefix                              |
+| `SALVO_MAX_SPRAY`    | `4`                                          | Confirm-before-fire threshold                            |
+| `SALVO_MAX_KILL`     | `24`                                         | Runaway vent/fan backstop                                |
+| `SALVO_VENT_GRACE`   | `3`                                          | Seconds before TERM escalates to KILL                    |
+| `SALVO_STALE_SECS`   | `14d`                                        | Age at which `lock` warns about cold context             |
 
 ## Project history
 

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>Salvo · Orbit</title>
+    <link rel="icon" type="image/svg+xml" href="mark.svg">
+    <link rel="stylesheet" href="orbit.css">
+    <script defer src="cosmos.js"></script>
+    <script defer src="worlds.js"></script>
+    <script defer src="orbits.js"></script>
+    <script defer src="sound.js"></script>
+    <script defer src="tidy.js"></script>
+    <script defer src="flight.js"></script>
+  </head>
+  <body>
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="tidy-mark" viewBox="0 0 24 24">
+        <path d="M2 13c1-6 6-10 12-10 5 0 8 3 8 7s-4 7-8 7c-4 0-6-2-6-4.5S10 8 13 8c2.3 0 3.8 1.2 3.8 3s-1.6 3-3.5 3"/>
+        <path d="M4 18c2 2 4.6 3 8 3 2.8 0 5-.7 6.6-1.6"/>
+      </symbol>
+      <symbol id="play" viewBox="0 0 24 24"><path d="M6 4.5v15l13-7.5z"/></symbol>
+      <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></symbol>
+      <symbol id="volume" viewBox="0 0 24 24">
+        <path d="M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4"/>
+      </symbol>
+      <symbol id="expand" viewBox="0 0 24 24">
+        <path d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/>
+      </symbol>
+      <symbol id="collapse" viewBox="0 0 24 24">
+        <path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/>
+      </symbol>
+      <symbol id="list" viewBox="0 0 24 24">
+        <path d="M9 6h12M9 12h12M9 18h12M3 6h1m-1 6h1m-1 6h1"/>
+      </symbol>
+      <symbol id="home" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="1.5"/>
+        <path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>
+      </symbol>
+      <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+      <symbol id="help" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M9.4 9a2.65 2.65 0 1 1 4.4 2c-1.1 1-1.8 1.1-1.8 2.6m0 3.1v.1"/>
+      </symbol>
+      <symbol id="fire" viewBox="0 0 24 24">
+        <path d="m3 21 5-5m-5-3 8-8m0 16 8-8"/>
+        <path d="m17 1 1.35 4.65L23 7l-4.65 1.35L17 13l-1.35-4.65L11 7l4.65-1.35Z" fill="currentColor" stroke-width=".6"/>
+        <circle cx="11.7" cy="12.4" r="1" fill="currentColor" stroke="none"/>
+      </symbol>
+      <symbol id="back" viewBox="0 0 24 24"><path d="M19 12H4m7-7-7 7 7 7"/></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+      <symbol id="search" viewBox="0 0 24 24">
+        <circle cx="10" cy="10" r="6.6"/><path d="m15 15 6 6"/>
+      </symbol>
+      <symbol id="check" viewBox="0 0 24 24"><path d="m4 13 5 5L20 6"/></symbol>
+      <symbol id="sync" viewBox="0 0 24 24">
+        <path d="M4 10a8 8 0 0 1 14-3l2 3m0-6v6h-6M20 14a8 8 0 0 1-14 3l-2-3m0 6v-6h6"/>
+      </symbol>
+    </svg>
+    <main id="stage">
+      <canvas id="sky" aria-hidden="true"></canvas>
+      <canvas id="map" aria-label="Interactive session map. Open Sessions for a keyboard-accessible list."></canvas>
+      <div class="vignette"></div>
+    </main>
+    <header class="hud">
+      <button id="brand" title="Return to the system (0)" aria-label="Salvo · Return to the system">
+        <img src="mark.svg" alt="" width="42" height="42">
+        <svg class="wordmark" viewBox="0 0 160 24" aria-hidden="true" fill="currentColor">
+          <path d="M27 0H7Q1 0 1 6v3q0 5 6 5h13v4H0v5h21q6 0 6-6v-3q0-5-6-5H8V5h19Z"/>
+          <path d="M32 23 45 0h8l13 23h-8l-2-4H42l-2 4Zm13-9h8l-4-8Z" fill-rule="evenodd"/>
+          <path d="M72 0h7v17h18v6H72ZM96 0h8l9 16 9-16h8l-13 23h-8Z"/>
+          <path d="M139 0h14q7 0 7 7v9q0 7-7 7h-14q-7 0-7-7V7q0-7 7-7Zm2 6q-2 0-2 2v7q0 2 2 2h10q2 0 2-2V8q0-2-2-2Z" fill-rule="evenodd"/>
+        </svg>
+      </button>
+      <i class="divider"></i>
+      <div class="source-box">
+        <button id="source" aria-expanded="false" aria-controls="sources">
+          <i class="signal"></i><span id="source-name">Showcase</span>
+          <svg><use href="#chevron"/></svg>
+        </button>
+        <div id="sources" class="glass" hidden></div>
+      </div>
+      <nav aria-label="View controls">
+        <button id="tidy" title="Preview cleanup (D)">
+          <svg><use href="#tidy-mark"/></svg><span>Tidy</span>
+        </button>
+        <button id="tour" aria-label="Play tour" title="Play guided tour (T)" aria-pressed="false">
+          <svg><use href="#play"/></svg><span>Play tour</span>
+        </button>
+        <button class="square" id="sound" title="Enable sound (M)" aria-label="Sound" aria-pressed="false">
+          <svg><use href="#volume"/></svg>
+        </button>
+        <button class="square" id="fullscreen" title="Full screen (F)" aria-label="Full screen">
+          <svg><use href="#expand"/></svg>
+        </button>
+        <i class="divider"></i>
+        <button aria-label="Sessions" id="index" class="outlined" title="Find a session (/)" aria-controls="panel" aria-expanded="false">
+          <svg><use href="#list"/></svg><span>Sessions</span>
+        </button>
+      </nav>
+    </header>
+    <div id="crumb" class="hud" hidden>
+      <button id="out" class="outlined"><svg><use href="#back"/></svg>All spaces</button>
+      <span id="space-name"></span>
+    </div>
+    <div id="tour-caption" aria-hidden="true"></div>
+    <aside id="tooltip" hidden></aside>
+    <div id="sequence" aria-live="polite" hidden></div>
+    <div id="notice" class="glass" role="status" hidden></div>
+    <footer class="hud">
+      <section id="stats" aria-label="Visible sessions">
+        <div id="numbers"></div>
+        <div id="legend"></div>
+      </section>
+      <div id="camera" class="glass">
+        <button class="square" id="smaller" title="Zoom out (−)" aria-label="Zoom out">
+          <svg><use href="#minus"/></svg>
+        </button>
+        <button class="square" id="reset" title="Reset view (0)" aria-label="Reset view">
+          <svg><use href="#home"/></svg>
+        </button>
+        <button class="square" id="larger" title="Zoom in (+)" aria-label="Zoom in">
+          <svg><use href="#plus"/></svg>
+        </button>
+        <i class="divider"></i>
+        <button class="square" id="motion" title="Pause motion (P)" aria-label="Pause motion">
+          <svg><use href="#pause"/></svg>
+        </button>
+      </div>
+      <div class="actions">
+        <button id="guide" class="square" title="How to fly (?)" aria-label="How to fly">
+          <svg><use href="#help"/></svg>
+        </button>
+        <button id="salvo" title="Light up the system (Space) · Visual effect only">
+          <svg><use href="#fire"/></svg>Fire salvo <kbd>SPACE</kbd>
+        </button>
+      </div>
+    </footer>
+    <aside id="panel" class="glass" aria-label="Sessions" hidden>
+      <div class="panel-head">
+        <button id="previous" class="square" aria-label="Back to sessions" hidden>
+          <svg><use href="#back"/></svg>
+        </button>
+        <h2 id="panel-name">Sessions</h2>
+        <button id="refresh" class="square" title="Refresh" aria-label="Refresh">
+          <svg><use href="#sync"/></svg>
+        </button>
+        <button id="dismiss" class="square" title="Close (Esc)" aria-label="Close">
+          <svg><use href="#close"/></svg>
+        </button>
+      </div>
+      <section id="catalog">
+        <label class="search">
+          <svg><use href="#search"/></svg>
+          <input id="query" placeholder="Search sessions and spaces" aria-label="Search sessions and spaces" type="search" autocomplete="off" spellcheck="false">
+        </label>
+        <div id="scope"></div>
+        <div id="rows"></div>
+      </section>
+      <section id="inspect" hidden></section>
+      <section id="review" hidden></section>
+    </aside>
+    <dialog id="instructions" class="glass">
+      <div class="panel-head">
+        <h2>How to fly</h2>
+        <button id="close-help" class="square" aria-label="Close"><svg><use href="#close"/></svg></button>
+      </div>
+      <p>Each planet is a space. The lights around it are sessions. Pick a planet to fly in, or a light to see its session.</p>
+      <dl>
+        <dt>Rotate and tilt</dt><dd>Drag</dd>
+        <dt>Zoom</dt><dd>Scroll or <kbd>−</kbd> <kbd>+</kbd></dd>
+        <dt>Find a session</dt><dd><kbd>/</kbd></dd>
+        <dt>Preview tidy</dt><dd><kbd>D</kbd></dd>
+        <dt>Guided tour</dt><dd><kbd>T</kbd></dd>
+        <dt>Sound</dt><dd><kbd>M</kbd></dd>
+        <dt>Pause motion</dt><dd><kbd>P</kbd></dd>
+        <dt>Full screen</dt><dd><kbd>F</kbd></dd>
+        <dt>Return to the system</dt><dd><kbd>0</kbd></dd>
+        <dt>Fire salvo</dt><dd><kbd>Space</kbd></dd>
+      </dl>
+      <p class="hint">Fire salvo is a light show. It never starts, stops or sends anything to a session.</p>
+    </dialog>
+  </body>
+</html>
