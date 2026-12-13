@@ -40,6 +40,13 @@ the showcase tour. Move the pointer or press a key to see them again.
 
 ## Map live sessions
 
+[Herd](https://github.com/nathanmauro/herd) is the command-line tool Orbit uses to find live
+Rex and Herdr sessions. It gives Orbit a list of tabs and a cleanup plan. The offline showcase
+and tmux view work without it.
+
+To check the connection, run `herd overview rex` or `herd overview herdr` in the same shell
+you use to launch Salvo. If you use both, `herd overview` shows them together.
+
 The local Mac window uses Python 3.9+, Swift and WebKit. The first run builds a
 small window host with `xcrun swiftc` under `~/Library/Caches/Salvo`. It opens the
 same local files as the browser and adds a narrow bridge to the installed command-line
@@ -54,8 +61,7 @@ salvo tidy                    # Open the configured herd backend at its review s
 salvo tidy --backend herdr --json
 ```
 
-The Herdr and Rex views require the optional local `herd` proxy with its backend and
-JSON commands. The source menu switches views without changing the proxy's configuration.
+The source menu switches views without changing Herd’s default backend.
 Orbit refreshes the list about every 12 seconds. Selecting **View screen** requests text
 for one session. **Focus** goes through `herd focus` and shows any refusal from the
 backend. The tmux view offers a screen preview and an attach command.
@@ -73,6 +79,10 @@ addresses. Orbit checks the plan again and passes only the selected addresses to
 `herd --backend herdr tidy --apply`. It animates only confirmed closures and reports
 skips or failures. Rex supports preview only. The showcase's Restore button applies
 only to fictional sessions.
+
+To answer a session from another device, see [Rex App](https://github.com/nathanmauro/rex-app).
+The [Agent Field Manual](https://github.com/nathanmauro/agent-field-manual) covers how I hand
+work from one session to the next.
 
 ## The terminal tool
 
