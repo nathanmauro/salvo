@@ -278,7 +278,8 @@ sh tests/test_seed_builder.sh
 bash tests/test_salvo_smoke.sh
 ```
 
-The same checks run on a macOS GitHub Actions runner. The Orbit tests simulate
+[`.github/workflows`](./.github/workflows) defines the same checks for a macOS runner. GitHub
+Actions is off for this repository, so run them locally. The Orbit tests simulate
 herd responses, including a changed session, a partial failure and an empty selection.
 
 <details>
